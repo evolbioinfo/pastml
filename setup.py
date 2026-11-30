@@ -24,7 +24,7 @@ setup(
         'Programming Language :: Python :: 3.12',
         'Programming Language :: Python :: 3 :: Only',
     ],
-    version='1.9.52',
+    version='1.9.53',
     description='Ancestral character reconstruction and visualisation for rooted phylogenetic trees.',
     author='Anna Zhukova',
     author_email='anna.zhukova@pasteur.fr',

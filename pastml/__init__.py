@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime
 
-PASTML_VERSION = '1.9.52'
+PASTML_VERSION = '1.9.53'
 
 METHOD = 'method'
 STATES = 'states'
