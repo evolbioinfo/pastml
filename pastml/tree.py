@@ -20,7 +20,8 @@ DATE = 'date'
 DATE_CI = 'date_CI'
 
 DATE_REGEX = r'[+-]*[\d]+[.\d]*(?:[e][+-][\d]+){0,1}'
-DATE_COMMENT_REGEX = '[&,:]date[=]["]{{0,1}}({})["]{{0,1}}'.format(DATE_REGEX)
+# the date as a number (e.g. 2015.2) or as a calendar date (e.g. 2015-03-14 or 2015-03), see parse_date
+DATE_COMMENT_REGEX = r'[&,:]date[=]["]{0,1}([^",\]\s]+)["]{0,1}'
 CI_DATE_REGEX_LSD = '[&,:]CI_date[=]["]{{0,1}}[{{]{{0,1}}({})\s*[,;]{{0,1}}\s*({})[}}]{{0,1}}["]{{0,1}}'.format(
     DATE_REGEX, DATE_REGEX)
 CI_DATE_REGEX_PASTML = '[&,:]date_CI[=]["]{{0,1}}({})[|]({})["]{{0,1}}'.format(DATE_REGEX, DATE_REGEX)
@@ -34,9 +35,9 @@ def parse_date(d):
         return float(d)
     except ValueError:
         try:
-            return datetime2numeric(pd.to_datetime(d, infer_datetime_format=True))
+            return datetime2numeric(pd.to_datetime(d))
         except ValueError:
-            raise ValueError('Could not infer the date format for root date "{}", please check it.'.format(d))
+            raise ValueError('Could not infer the date format for date "{}", please check it.'.format(d))
 
 
 def get_dist_to_root(tip):
@@ -62,7 +63,7 @@ def annotate_dates(forest, root_dates=None, annotate_zeros=True):
                     if parent_date is not None:
                         node.add_feature(DATE, parent_date + node.dist)
             else:
-                node.add_feature(DATE, float(getattr(node, DATE)))
+                node.add_feature(DATE, parse_date(getattr(node, DATE)))
             ci = getattr(node, DATE_CI, None)
             if ci and not isinstance(ci, list) and not isinstance(ci, tuple):
                 node.del_feature(DATE_CI)
@@ -273,7 +274,7 @@ def parse_nexus(tree_path, columns=None):
                     ci = next(iter(re.findall(CI_DATE_REGEX_PASTML, comment)), None)
             if date is not None:
                 try:
-                    date = float(date)
+                    date = parse_date(date)
                     node.add_feature(DATE, date)
                 except:
                     pass
