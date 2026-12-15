@@ -22,6 +22,7 @@ from pastml.ml import MARGINAL_PROBABILITIES, is_ml, is_marginal, MPPA, ml_acr, 
 from pastml.sb_corrector import ARITHMETIC, GEOMETRIC, ALPHA, _LAMBDA, M_MIN, M_MAX, \
     sampling_bias_correction_pipeline, prune_tree_by_state_counts, PruneMethod, \
     get_inner_node_states, set_inner_node_states, read_frequency_priors, add_tree_suffixes, remove_tree_suffixes
+from pastml.epochs import EpochsType, get_epoch_dates
 from pastml.models import MODEL, SCALING_FACTOR, SMOOTHING_FACTOR
 from pastml.models.CustomRatesModel import CustomRatesModel, CUSTOM_RATES
 from pastml.models.EFTModel import EFTModel, EFT
@@ -554,7 +555,8 @@ def pastml_pipeline(tree, data=None, data_sep='\t', id_index=0,
                     pajek=None, pajek_timing=VERTICAL, recursion_limit=0, 
                     sampling_bias_correction = False, freq_priors = None, freq_priors_format = "JSON",
                     alpha = ALPHA, _lambda = _LAMBDA, interpolation_method = GEOMETRIC, 
-                    prune_method = PruneMethod.PRUNE_LONGEST_TIP_BRANCHES, m_min = M_MIN, m_max = M_MAX):
+                    prune_method = PruneMethod.PRUNE_LONGEST_TIP_BRANCHES, m_min = M_MIN, m_max = M_MAX,
+                    epochs=None, epoch_type=EpochsType.EPOCHS_DATE):
     """
     Applies PastML to the given tree(s) with the specified states and visualises the result (as html maps).
 
@@ -745,6 +747,19 @@ def pastml_pipeline(tree, data=None, data_sep='\t', id_index=0,
         maximum number of annotated tips to be retained per column (the same for all columns).
     :type m_max: int
 
+    :param epochs: (optional, default is None, i.e. a single epoch) epoch-based inference:
+        the boundaries between consecutive epochs, in increasing order (e.g. [2021] for two epochs,
+        before and after 2021). The model parameters are optimised separately within each epoch.
+        How the values are interpreted is set by epoch_type.
+    :type epochs: list(float)
+    :param epoch_type: (optional, default is 'date') how the epochs values are given:
+        'date' - on the dates of the tree(s) (dated nexus tree(s), or root_date with branch lengths in time units),
+        for a forest all trees share the same date axis;
+        'since_root' - time since the root, in branch length units, for a forest measured from the oldest root;
+        'relative' - fractions in (0, 1) of the time between the root and the latest tip,
+        for a forest computed over the whole forest (0 being the earliest root and 1 the latest tip of all the trees).
+    :type epoch_type: str
+
     :param upload_to_itol: (optional, default is False) whether iTOL annotations
         for the reconstructed characters associated with the named tree (i.e. the one found in work_dir) should be created.
         If additionally itol_id and itol_project are specified,
@@ -771,7 +786,7 @@ def pastml_pipeline(tree, data=None, data_sep='\t', id_index=0,
 
     if threads < 1:
         threads = max(os.cpu_count(), 1)
-
+    
     if sampling_bias_correction and freq_priors:
         # Read the prior frequencies once: the dictionary is then used by both the checks and the SB pipeline
         freq_priors = read_frequency_priors(freq_priors, freq_priors_format)
@@ -780,11 +795,12 @@ def pastml_pipeline(tree, data=None, data_sep='\t', id_index=0,
 
     roots, columns, column2states, name_column, age_label, parameters, rates, optimized_counts = \
         _validate_input(tree, columns, name_column if html_compressed or html_mixed else None, data, data_sep, id_index,
-                        root_date if html_compressed or html or html_mixed or upload_to_itol else None,
+                        root_date if html_compressed or html or html_mixed or upload_to_itol or epochs is not None else None,
                         copy_only=copy_only, parameters=parameters, rates=rate_matrix, 
                         sampling_bias_correction = sampling_bias_correction, freq_priors = freq_priors, 
                         alpha=alpha, freq_priors_format = freq_priors_format, 
-                        _lambda = _lambda, interpolation_method=interpolation_method, m_min=m_min, m_max=m_max)
+                        _lambda = _lambda, interpolation_method=interpolation_method, m_min=m_min, m_max=m_max,
+                        epochs=epochs, epoch_type=epoch_type)
 
     if not work_dir:
         work_dir = get_pastml_work_dir(tree)
@@ -934,7 +950,7 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
                     root_dates=None, copy_only=False, parameters=None, rates=None,
                     sampling_bias_correction = False, freq_priors = None, freq_priors_format = "JSON",
                     alpha = ALPHA, _lambda = _LAMBDA, interpolation_method = GEOMETRIC,
-                    m_min = M_MIN, m_max = M_MAX):
+                    m_min = M_MIN, m_max = M_MAX, epochs=None, epoch_type=EpochsType.EPOCHS_DATE):
     logger = logging.getLogger('pastml')
     logger.debug('\n=============INPUT DATA VALIDATION=============')
 
@@ -975,6 +991,18 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
             logger.warning('The specified M_max ({}) exceeds the total number of tips ({}), '
                            'hence it is not limiting.'.format(m_max, total_leaves))
 
+    if epochs is not None:
+        if epoch_type not in [method.value for method in EpochsType]:
+            raise ValueError('Epoch type must be one of {}, got {}.'
+                            .format(', '.join([method.value for method in EpochsType]), epoch_type))
+        epochs = [float(_) for _ in (epochs if isinstance(epochs, list) else [epochs])]
+        if any(e1 >= e2 for (e1, e2) in zip(epochs[:-1], epochs[1:])):
+            raise ValueError('Epoch boundaries must be strictly increasing, got {}.'
+                             .format(' '.join('{:g}'.format(_) for _ in epochs)))
+        if EpochsType.EPOCHS_RELATIVE == epoch_type and any(e <= 0 or e >= 1 for e in epochs):
+            raise ValueError('With the epoch type {}, the epoch boundaries must be between 0 and 1 (exclusive).'
+                             .format(EpochsType.EPOCHS_RELATIVE.value))
+    
     column2annotated = Counter()
     column2states = defaultdict(set)
     optimized_counts = {}
@@ -1107,6 +1135,10 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
         if (root_dates is None and not next((True for root in roots if getattr(root, DATE, None) is not None), False)) \
         else DATE_LABEL
     annotate_dates(roots, root_dates=root_dates)
+
+    if epochs is not None:
+        epoch_dates = get_epoch_dates(roots, epochs, epoch_type)
+        raise NotImplementedError('Epoch-based inference (--epochs) is not implemented yet.')
     logger.debug('Finished input validation.')
 
     column2states = {c: np.array(sorted(states)) for c, states in column2states.items()}
@@ -1285,8 +1317,33 @@ def main():
                                 ' this option will be ignored. '
                                 'If --reoptimise is also specified, '
                                 'the frequencies will only be smoothed but not reoptimised. ')
-    
-    
+
+    # Epoch based inference
+    epoch_group = parser.add_argument_group('Epoch-based inference related arguments')
+    epoch_group.add_argument('-e', '--epochs', nargs='+', type=float, default=None,
+                             help="Boundaries between consecutive epochs, in increasing order: "
+                                  "the model parameters are optimised separately within each epoch. "
+                                  "For example, for a tree spanning from 2019 (root) to 2025 (latest tip), "
+                                  "--epochs 2021 defines two epochs (2019-2021 and 2021-2025), "
+                                  "and --epochs 2021 2023 three. "
+                                  "How the values are interpreted is set by --epoch_type (see below).")
+    epoch_group.add_argument('--epoch_type', choices=[method.value for method in EpochsType], 
+                             default=EpochsType.EPOCHS_DATE, type=EpochsType,
+                             help="how the --epochs values are given: "
+                                  "'{date}' (default) - actual dates (e.g. --epochs 2021), "
+                                  "which requires dated tree(s) (e.g. a nexus tree produced by LSD2) "
+                                  "or --root_date with branch lengths in time units "
+                                  "(in a forest, all the trees share the same date axis); "
+                                  "'{since_root}' - time since the root, in branch length units (e.g. --epochs 10) "
+                                  "(in a forest, measured from the oldest root); "
+                                  "'{relative}' - fractions of the time between the root and the latest tip, "
+                                  "between 0 (root) and 1 (latest tip) (e.g. --epochs 0.3) "
+                                  "(in a forest, computed over the whole forest, "
+                                  "0 being the earliest root and 1 the latest tip of all the trees)."
+                             .format(date=EpochsType.EPOCHS_DATE.value, 
+                                    since_root=EpochsType.EPOCHS_SINCE_ROOT.value, 
+                                    relative=EpochsType.EPOCHS_RELATIVE.value))
+
     # Sampling Bias Correction group
     sb_group = parser.add_argument_group('Sampling bias correciton related arguments')
     sb_group.add_argument('-sbc', '--sampling_bias_correction',
@@ -1350,7 +1407,9 @@ def main():
     vis_group.add_argument('--root_date', required=False, default=None,
                            help="date(s) of the root(s) (for dated tree(s) only), "
                                 "if specified, used to visualise a timeline based on dates "
-                                "(otherwise it is based on distances to root).",
+                                "(otherwise it is based on distances to root). "
+                                "Also used to place the --epochs boundaries (with --epoch_type {})."
+                                .format(EpochsType.EPOCHS_DATE.value),
                            type=str, nargs='*')
     vis_group.add_argument('--tip_size_threshold', type=int, default=REASONABLE_NUMBER_OF_TIPS,
                            help="recursively remove the tips of size less than threshold-th largest tip"
