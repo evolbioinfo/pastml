@@ -28,6 +28,9 @@ CI_DATE_REGEX_PASTML = '[&,:]date_CI[=]["]{{0,1}}({})[|]({})["]{{0,1}}'.format(D
 COLUMN_REGEX_PASTML = '[&,]{column}[=]([^]^,]+)'
 
 IS_POLYTOMY = 'polytomy'
+IS_EPOCH_CUT = 'epoch_cut'
+EPOCH_DATE = 'epoch_date'
+EPOCH = 'epoch'
 
 
 def parse_date(d):

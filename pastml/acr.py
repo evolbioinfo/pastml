@@ -22,7 +22,7 @@ from pastml.ml import MARGINAL_PROBABILITIES, is_ml, is_marginal, MPPA, ml_acr, 
 from pastml.sb_corrector import ARITHMETIC, GEOMETRIC, ALPHA, _LAMBDA, M_MIN, M_MAX, \
     sampling_bias_correction_pipeline, prune_tree_by_state_counts, PruneMethod, \
     get_inner_node_states, set_inner_node_states, read_frequency_priors, add_tree_suffixes, remove_tree_suffixes
-from pastml.epochs import EpochsType, get_epoch_dates
+from pastml.epochs import EpochsType, get_epoch_dates, insert_epoch_cuts
 from pastml.models import MODEL, SCALING_FACTOR, SMOOTHING_FACTOR
 from pastml.models.CustomRatesModel import CustomRatesModel, CUSTOM_RATES
 from pastml.models.EFTModel import EFTModel, EFT
@@ -1138,6 +1138,7 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
 
     if epochs is not None:
         epoch_dates = get_epoch_dates(roots, epochs, epoch_type)
+        insert_epoch_cuts(roots, epoch_dates)
         raise NotImplementedError('Epoch-based inference (--epochs) is not implemented yet.')
     logger.debug('Finished input validation.')
 
