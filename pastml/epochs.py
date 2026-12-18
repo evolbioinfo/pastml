@@ -1,7 +1,7 @@
 from ete3 import Tree
 import logging
 from enum import Enum
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 
 from pastml.tree import DATE, IS_EPOCH_CUT, EPOCH_DATE, EPOCH
 
@@ -120,7 +120,7 @@ def insert_epoch_cuts(forest, epoch_dates, tolerance_frac=DATE_TOLERANCE):
 
     Every node gets the feature EPOCH: the index of the epoch of the branch above it
     (0 = before the first boundary, len(epoch_dates) = after the last one).
-    For a root, it is the epoch of its date.
+    For a root, it is the epoch of the branches below it (a root lying on the boundary k gets EPOCH = k + 1).
     A node lying on the boundary k (a cut, or an existing node within the tolerance) gets EPOCH = k
     (the branch above it ends at the boundary).
 
@@ -150,8 +150,15 @@ def insert_epoch_cuts(forest, epoch_dates, tolerance_frac=DATE_TOLERANCE):
             k = min(range(len(epoch_dates)), key=lambda i: abs(node_date - epoch_dates[i]))
             if abs(node_date - epoch_dates[k]) < tolerance:
                 node.add_feature(EPOCH_DATE, epoch_dates[k])
-            # bisect_left: a node lying exactly on the boundary k is in the epoch k
-            node.add_feature(EPOCH, bisect_left(epoch_dates, effective_date(node)))
+            # bisect_left: a node lying exactly on the boundary k is in the epoch k (i.e., the epoch before the boundary),
+            # except for a root (no branch above it), which is in the epoch of its branches, i.e. k + 1 (bisect_right)
+            bisect = bisect_right if node.is_root() else bisect_left
+            epoch = bisect(epoch_dates, effective_date(node))
+            # A node never gets an earlier epoch than its parent: this happens only to a branch lying
+            # on the boundary of a root (both moved onto it), which is then in the root's epoch
+            if not node.is_root():
+                epoch = max(epoch, getattr(node.up, EPOCH))
+            node.add_feature(EPOCH, epoch)
 
     # Then insert the cuts on the branches that cross a boundary
     counter = 0
