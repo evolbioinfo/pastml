@@ -121,7 +121,7 @@ def acr(forest, df=None, columns=None, column2states=None, prediction_method=MPP
         force_joint=True, threads=0,
         reoptimise=False, tau=0, resolve_polytomies=False, frequency_smoothing=False,
         sampling_bias_correction=False, optimized_counts=None, 
-        prune_method = PruneMethod.PRUNE_LONGEST_TIP_BRANCHES):
+        prune_method = PruneMethod.PRUNE_LONGEST_TIP_BRANCHES, epoch_dates = None):
     """
     Reconstructs ancestral states for the given tree and
     all the characters specified as columns of the given annotation dataframe.
@@ -171,6 +171,11 @@ def acr(forest, df=None, columns=None, column2states=None, prediction_method=MPP
     :type optimized_counts: dict
     :param prune_method: criterion used to choose the tips to prune.
     :type prune_method: pastml.sb_corrector.PruneMethod
+    :param epoch_dates: List of boundary epoch cuts.
+        For example, if the user wants to consider three epochs: [2010, 2012), [2012, 2017), and [2017, 2024],
+        the epoch_dates argument should only comprise the epoch boundaries: [2012, 2017] 
+    :type epoch_dates: list(float)
+    
 
     :return: list of ACR result dictionaries, one per character.
     :rtype: list(dict)
@@ -793,7 +798,7 @@ def pastml_pipeline(tree, data=None, data_sep='\t', id_index=0,
         if columns:
             _check_sampling_bias_correction_methods(columns, prediction_method, freq_priors)
 
-    roots, columns, column2states, name_column, age_label, parameters, rates, optimized_counts = \
+    roots, columns, column2states, name_column, age_label, parameters, rates, optimized_counts, epoch_dates = \
         _validate_input(tree, columns, name_column if html_compressed or html_mixed else None, data, data_sep, id_index,
                         root_date if html_compressed or html or html_mixed or upload_to_itol or epochs is not None else None,
                         copy_only=copy_only, parameters=parameters, rates=rate_matrix, 
@@ -815,7 +820,7 @@ def pastml_pipeline(tree, data=None, data_sep='\t', id_index=0,
                       force_joint=forced_joint, threads=threads, reoptimise=reoptimise, tau=None if smoothing else 0,
                       resolve_polytomies=resolve_polytomies, frequency_smoothing=frequency_smoothing,
                       sampling_bias_correction=sampling_bias_correction, optimized_counts=optimized_counts, 
-                      prune_method = prune_method)
+                      prune_method = prune_method, epoch_dates=epoch_dates)
 
     column2states = {acr_result[CHARACTER]: acr_result[STATES] for acr_result in acr_results}
 
@@ -991,6 +996,10 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
             logger.warning('The specified M_max ({}) exceeds the total number of tips ({}), '
                            'hence it is not limiting.'.format(m_max, total_leaves))
 
+    if epochs and sampling_bias_correction:
+        raise NotImplementedError('Epoch-based inference (--epochs) is currently not working '
+                                  'with sampling bias correction.')
+    
     if epochs is not None:
         if epoch_type not in [method.value for method in EpochsType]:
             raise ValueError('Epoch type must be one of {}, got {}.'
@@ -1136,6 +1145,7 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
         else DATE_LABEL
     annotate_dates(roots, root_dates=root_dates)
 
+    epoch_dates = None
     if epochs is not None:
         epoch_dates = get_epoch_dates(roots, epochs, epoch_type)
         insert_epoch_cuts(roots, epoch_dates)
@@ -1171,7 +1181,8 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
     for i, tree in enumerate(roots):
         name_tree(tree, suffix='' if len(roots) == 1 else '_{}'.format(i))
 
-    return roots, columns, column2states, name_column, age_label, parameters, rates, optimized_counts
+    return roots, columns, column2states, name_column, age_label, \
+            parameters, rates, optimized_counts, epoch_dates
 
 
 def _serialize_predicted_states(columns, out_data, roots, dates_are_dates=True):

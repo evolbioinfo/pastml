@@ -1,12 +1,19 @@
 # Execute from the project root:
 # $ python -m unittest tests.EpochsTest -v
 
+import io
 import random
 import unittest
 
+import numpy as np
 from ete3 import Tree
 
+from pastml.annotation import ForestStats
 from pastml.epochs import get_epoch_dates, check_dates, insert_epoch_cuts, remove_epoch_cuts, EpochsType
+from pastml.ml import get_bottom_up_loglikelihood, initialize_allowed_states, optimize_likelihood_params
+from pastml.models.EpochModel import EpochModel
+from pastml.models.F81Model import F81Model
+from pastml.models.HKYModel import HKYModel, HKY_STATES
 from pastml.tree import annotate_dates, DATE, EPOCH, EPOCH_DATE, IS_EPOCH_CUT
 
 
@@ -217,6 +224,125 @@ class EpochDatesTest(unittest.TestCase):
         tree = make_tree('(A:10,B:1)r;')
         (tree & 'A').add_feature(DATE, 12.)
         self.assertRaises(ValueError, check_dates, [tree], 0.1)
+
+
+CHARACTER = 'state'
+
+
+class EpochModelTest(unittest.TestCase):
+
+    def setUp(self):
+        random.seed(7)
+        np.random.seed(7)
+        tree = Tree()
+        tree.populate(40, random_branches=True)
+        for i, node in enumerate(tree.traverse('preorder')):
+            node.name = 'n{}'.format(i)
+        self.nwk = tree.write(format=1, format_root_node=True)
+        self.tip2state = {tip.name: random.choice(HKY_STATES) for tip in tree}
+
+    def make_forest(self):
+        """The same annotated dated tree each time, as a forest (dates from 0)."""
+        tree = make_tree(self.nwk)
+        for tip in tree:
+            tip.add_feature(CHARACTER, {self.tip2state[tip.name]})
+        return [tree]
+
+    def get_cut_forest(self, epoch_fractions):
+        forest = self.make_forest()
+        t_max = max(getattr(tip, DATE) for tip in forest[0])
+        epoch_dates = [f * t_max for f in epoch_fractions]
+        insert_epoch_cuts(forest, epoch_dates, tolerance_frac=0)
+        return forest, epoch_dates
+
+    @staticmethod
+    def loglikelihood(forest, model, is_marginal=True):
+        for tree in forest:
+            initialize_allowed_states(tree, CHARACTER, model.states)
+        return sum(get_bottom_up_loglikelihood(tree=tree, character=CHARACTER, model=model,
+                                               is_marginal=is_marginal, alter=True) for tree in forest)
+
+    def check_same_likelihood(self, model_class, **kwargs):
+        forest = self.make_forest()
+        # the same forest stats (of the uncut forest) for both: they define the default scaling factor
+        kwargs['forest_stats'] = ForestStats(forest, log=False)
+        expected = [self.loglikelihood(forest, model_class(**kwargs), is_marginal) for is_marginal in (True, False)]
+
+        cut_forest, epoch_dates = self.get_cut_forest([0.2, 0.5, 0.7])
+        self.assertTrue(cut_forest[0].search_nodes(**{IS_EPOCH_CUT: True}), msg='No cut inserted')
+        epoch_model = EpochModel(model_class, epoch_dates, **kwargs)
+        self.assertEqual(4, epoch_model.num_epochs)
+        for is_marginal, lh in zip((True, False), expected):
+            self.assertAlmostEqual(lh, self.loglikelihood(cut_forest, epoch_model, is_marginal), places=8)
+
+    def test_same_parameters_same_likelihood_F81(self):
+        # identical parameters in all the epochs: the cuts must not change the likelihood
+        self.check_same_likelihood(F81Model, states=HKY_STATES, sf=1.3,
+                                   frequencies=np.array([0.1, 0.2, 0.3, 0.4]))
+
+    def test_same_parameters_same_likelihood_HKY(self):
+        self.check_same_likelihood(HKYModel, sf=0.8, kappa=3, frequencies=np.array([0.4, 0.1, 0.3, 0.2]))
+
+    def test_branch_and_root_use_their_epoch(self):
+        forest, epoch_dates = self.get_cut_forest([0.5])
+        model = EpochModel(F81Model, epoch_dates, states=HKY_STATES, forest_stats=ForestStats(forest, log=False))
+        model.models[0].sf, model.models[1].sf = 1., 3.
+        model.models[1].frequencies = np.array([0.7, 0.1, 0.1, 0.1])
+        for node in forest[0].iter_descendants():
+            k = getattr(node, EPOCH)
+            np.testing.assert_array_equal(model.models[k].get_Pij_t(node.dist), model.get_branch_Pij(node))
+        np.testing.assert_array_equal(model.models[getattr(forest[0], EPOCH)].frequencies,
+                                      model.get_root_frequencies(forest[0]))
+
+    def test_different_parameters_change_the_likelihood(self):
+        forest, epoch_dates = self.get_cut_forest([0.5])
+        model = EpochModel(F81Model, epoch_dates, states=HKY_STATES, forest_stats=ForestStats(forest, log=False))
+        lh = self.loglikelihood(forest, model)
+        model.models[1].sf = model.models[1].sf * 5
+        self.assertNotAlmostEqual(lh, self.loglikelihood(forest, model), places=3)
+
+    def test_active_epoch(self):
+        forest, epoch_dates = self.get_cut_forest([0.3, 0.6])
+        model = EpochModel(F81Model, epoch_dates, states=HKY_STATES, forest_stats=ForestStats(forest, log=False))
+        # scaling factor + 3 frequencies, for the active epoch only
+        self.assertEqual(4, model.get_num_params())
+        self.assertEqual(4, len(model.get_bounds()))
+        before = [m.get_optimised_parameters().copy() for m in model.models]
+        model.set_active_epoch(1)
+        ps = before[1] * 2
+        model.set_params_from_optimised(ps)
+        np.testing.assert_allclose(ps, model.get_optimised_parameters())
+        np.testing.assert_allclose(ps, model.models[1].get_optimised_parameters())
+        for k in (0, 2):
+            np.testing.assert_array_equal(before[k], model.models[k].get_optimised_parameters())
+        self.assertRaises(ValueError, model.set_active_epoch, 3)
+        model.freeze()
+        self.assertTrue(all(0 == m.get_num_params() for m in model.models))
+
+    def test_optimise_one_epoch(self):
+        forest, epoch_dates = self.get_cut_forest([0.5])
+        model = EpochModel(F81Model, epoch_dates, states=HKY_STATES, forest_stats=ForestStats(forest, log=False))
+        lh = self.loglikelihood(forest, model)
+        epoch0 = model.models[0].get_optimised_parameters().copy()
+        model.set_active_epoch(1)
+        observed_frequencies = np.array([0.25, 0.25, 0.25, 0.25])
+        optimised_lh = optimize_likelihood_params(forest=forest, character=CHARACTER, model=model,
+                                                  observed_frequencies=observed_frequencies)
+        self.assertGreaterEqual(optimised_lh, lh - 1e-6)
+        self.assertAlmostEqual(optimised_lh, self.loglikelihood(forest, model), places=6)
+        np.testing.assert_array_equal(epoch0, model.models[0].get_optimised_parameters())
+
+    def test_save_parameters(self):
+        forest, epoch_dates = self.get_cut_forest([0.5])
+        model = EpochModel(HKYModel, epoch_dates, forest_stats=ForestStats(forest, log=False))
+        buffer = io.StringIO()
+        model.save_parameters(buffer)
+        keys = [line.split('\t')[0] for line in buffer.getvalue().splitlines()]
+        self.assertEqual(['model', 'num_nodes', 'num_tips', 'epoch_boundary_0'], keys[:4])
+        for k in (0, 1):
+            for key in ('scaling_factor', 'smoothing_factor', 'kappa', 'A', 'T'):
+                self.assertIn('{}.epoch_{}'.format(key, k), keys)
+        self.assertEqual(len(keys), len(set(keys)))
 
 
 if __name__ == '__main__':

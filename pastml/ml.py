@@ -7,8 +7,8 @@ from scipy.optimize import minimize
 
 from pastml import get_personalized_feature_name, CHARACTER, METHOD, NUM_SCENARIOS, NUM_UNRESOLVED_NODES, \
     NUM_STATES_PER_NODE, PERC_UNRESOLVED, STATES
-from pastml.models import ModelWithFrequencies
 from pastml.parsimony import parsimonious_acr, MP
+from pastml.epochs import is_supressible
 
 LOG_LIKELIHOOD = 'log_likelihood'
 RESTRICTED_LOG_LIKELIHOOD_FORMAT_STR = '{}_restricted_{{}}'.format(LOG_LIKELIHOOD)
@@ -109,7 +109,7 @@ def get_bottom_up_loglikelihood(tree, character, model, is_marginal=True, alter=
     for node in tree.traverse('postorder'):
         calc_node_bu_likelihood(node, allowed_state_feature, lh_feature, lh_sf_feature, lh_joint_state_feature,
                                 is_marginal, model)
-    root_likelihoods = getattr(tree, lh_feature) * model.frequencies
+    root_likelihoods = getattr(tree, lh_feature) * model.get_root_frequencies(tree)
     root_likelihoods = root_likelihoods.sum() if is_marginal else root_likelihoods.max()
 
     if altered_nodes:
@@ -121,18 +121,38 @@ def get_bottom_up_loglikelihood(tree, character, model, is_marginal=True, alter=
     return np.log(root_likelihoods) - getattr(tree, lh_sf_feature) / np.log10(np.e)
 
 
+def _skip_epoch_cuts(child, model):
+    """
+    Returns the first node at or below the given child that is not an epoch cut,
+    and the product of the transition probability matrices of the branches in between
+    (the states of the epoch cuts are thus summed out).
+    """
+    Pij = model.get_branch_Pij(child)
+    while is_supressible(child):
+        child = child.children[0]
+        Pij = Pij.dot(model.get_branch_Pij(child))
+    return child, Pij
+
+
 def calc_node_bu_likelihood(node, allowed_state_feature, lh_feature, lh_sf_feature, lh_joint_state_feature, is_marginal,
                             model):
+    # in the joint reconstruction the epoch cuts are skipped (summed out) by their parent nodes
+    if not is_marginal and is_supressible(node):
+        return
+
     allowed_states = getattr(node, allowed_state_feature)
     log_likelihood_array = np.log10(np.ones(len(allowed_states), dtype=np.float64) * allowed_states)
     factors = 0
+    below_nodes = []
     for child in node.children:
-        child_likelihoods = model.get_Pij_t(child.dist) * getattr(child, lh_feature)
+        below, Pij = (child, model.get_branch_Pij(child)) if is_marginal else _skip_epoch_cuts(child, model)
+        below_nodes.append(below)
+        child_likelihoods = Pij * getattr(below, lh_feature)
         if is_marginal:
             child_likelihoods = child_likelihoods.sum(axis=1)
         else:
             child_states = child_likelihoods.argmax(axis=1)
-            child.add_feature(lh_joint_state_feature, child_states)
+            below.add_feature(lh_joint_state_feature, child_states)
             child_likelihoods = child_likelihoods.max(axis=1)
         child_likelihoods = np.maximum(child_likelihoods, 0)
         log_likelihood_array += np.log10(child_likelihoods)
@@ -145,7 +165,7 @@ def calc_node_bu_likelihood(node, allowed_state_feature, lh_feature, lh_sf_featu
                                         .format(node.name, child.name, child.dist))
         factors += rescale_log(log_likelihood_array)
     node.add_feature(lh_feature, np.power(10, log_likelihood_array))
-    node.add_feature(lh_sf_feature, factors + sum(getattr(_, lh_sf_feature) for _ in node.children))
+    node.add_feature(lh_sf_feature, factors + sum(getattr(_, lh_sf_feature) for _ in below_nodes))
 
 
 def rescale_log(loglikelihood_array):
@@ -211,7 +231,8 @@ def optimize_likelihood_params(forest, character, observed_frequencies, model):
         observed_frequencies = np.maximum(observed_frequencies, 1e-10)
 
     x0_JC = model.get_optimised_parameters()
-    optimise_frequencies = isinstance(model, ModelWithFrequencies) and model._optimise_frequencies
+    # (an EpochModel is not a ModelWithFrequencies but gives the flag of its active epoch)
+    optimise_frequencies = getattr(model, '_optimise_frequencies', False)
     x0_EFT = x0_JC
     if optimise_frequencies:
         model.frequencies = observed_frequencies
@@ -276,7 +297,7 @@ def calc_node_td_likelihood(node, td_lh_feature, td_lh_sf_feature, bu_lh_feature
         node.add_feature(td_lh_sf_feature, 0)
         return
     parent = node.up
-    node_pjis = np.transpose(model.get_Pij_t(node.dist))
+    node_pjis = np.transpose(model.get_branch_Pij(node))
     node_contribution = getattr(node, bu_lh_feature).dot(node_pjis)
     node_contribution[node_contribution <= 0] = 1
     parent_loglikelihood = np.log10(getattr(parent, td_lh_feature)) \
@@ -613,11 +634,14 @@ def choose_ancestral_states_joint(tree, feature, states, frequencies):
     _, state2array = get_state2allowed_states(states, False)
 
     def chose_consistent_state(node, state_index):
-        node.add_feature(joint_state_feature, state_index)
-        node.add_feature(allowed_state_feature, state2array[state_index])
+        if not is_supressible(node):
+            node.add_feature(joint_state_feature, state_index)
+            node.add_feature(allowed_state_feature, state2array[state_index])
 
         for child in node.children:
-            chose_consistent_state(child, getattr(child, lh_state_feature)[state_index])
+            # an epoch cut passes the state of its parent through to its child
+            chose_consistent_state(child, state_index if is_supressible(child)
+                                   else getattr(child, lh_state_feature)[state_index])
 
     chose_consistent_state(tree, (getattr(tree, lh_feature) * frequencies).argmax())
 
@@ -695,7 +719,7 @@ def ml_acr(forest, character, prediction_method, model, observed_frequencies, fo
                                             is_marginal=False, model=model, alter=True) for tree in forest)
         note_restricted_likelihood(JOINT, restricted_likelihood)
         for tree in forest:
-            choose_ancestral_states_joint(tree, character, model.states, model.frequencies)
+            choose_ancestral_states_joint(tree, character, model.states, model.get_root_frequencies(tree))
         process_reconstructed_states(JOINT)
 
     if is_marginal(prediction_method):
@@ -820,7 +844,7 @@ def marginal_counts(forest, character, model, n_repetitions=1_000):
             same_state_counts = np.zeros(n_states)
 
             for node in parent.children:
-                node_pjis = np.transpose(model.get_Pij_t(node.dist))
+                node_pjis = np.transpose(model.get_branch_Pij(node))
                 marginal_loglikelihood = np.log10(getattr(node, bu_lh_feature)) + np.log10(node_pjis) \
                                          + np.log10(model.frequencies * getattr(node, allowed_state_feature))
                 rescale_log(marginal_loglikelihood)

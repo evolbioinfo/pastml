@@ -35,6 +35,7 @@ class Model(object):
         self.calc_tau_factor()
 
         self._extra_params_fixed = False
+        self._is_stationary = True
 
     def calc_tau_factor(self):
         self._tau_factor = \
@@ -141,6 +142,12 @@ class Model(object):
         :rtype: function
         """
         raise NotImplementedError("Please implement this method in the Model subclass")
+
+    def get_branch_Pij(self, node):
+        """
+        Auxiliary function (w.r.t. epoch-based inference) to return Pij for a given branch 
+        """
+        return self.get_Pij_t(node.dist)
 
     def set_params_from_optimised(self, ps, **kwargs):
         """
@@ -271,6 +278,9 @@ class Model(object):
 
     def basic_params_fixed(self):
         return not self._optimise_tau and not self._optimise_sf
+
+    def get_root_frequencies(self, root):
+        return self.frequencies
 
 
 class ModelWithFrequencies(Model):
