@@ -8,7 +8,8 @@ from scipy.optimize import minimize
 from pastml import get_personalized_feature_name, CHARACTER, METHOD, NUM_SCENARIOS, NUM_UNRESOLVED_NODES, \
     NUM_STATES_PER_NODE, PERC_UNRESOLVED, STATES
 from pastml.parsimony import parsimonious_acr, MP
-from pastml.epochs import is_supressible
+from pastml.epochs import is_supressible, OPT_EPOCHS_LH_EPSILON, OPT_EPOCHS_MAX_ITER
+from pastml.models.EpochModel import EpochModel
 
 LOG_LIKELIHOOD = 'log_likelihood'
 RESTRICTED_LOG_LIKELIHOOD_FORMAT_STR = '{}_restricted_{{}}'.format(LOG_LIKELIHOOD)
@@ -191,31 +192,73 @@ def rescale_log(loglikelihood_array):
     return factors
 
 
+def optimize_epoch_likelihood_params(forest, character, observed_frequencies, model,
+                                     max_rounds=OPT_EPOCHS_MAX_ITER, lh_epsilon=OPT_EPOCHS_LH_EPSILON):
+    """
+    Optimizes the parameters of an epoch model by alternating over the epochs:
+    in each round, the parameters of each epoch are optimised in turn (see optimize_likelihood_params),
+    the other epochs being kept as they are. The rounds stop when a round improves the log likelihood
+    by less than lh_epsilon, or after max_rounds rounds.
+
+    :param forest: trees of interest, cut at the epoch boundaries (see pastml.epochs.insert_epoch_cuts)
+    :type forest: list(ete3.Tree)
+    :param character: character for which the likelihood is optimised
+    :type character: str
+    :param observed_frequencies: observed frequencies of the states over the whole forest
+        (used for the epochs without observed frequencies of their own, see EpochModel.observed_frequencies)
+    :type observed_frequencies: numpy.array
+    :param model: model of character evolution with its own parameters in each epoch
+    :type model: pastml.models.EpochModel.EpochModel
+    :param max_rounds: maximal number of rounds
+    :type max_rounds: int
+    :param lh_epsilon: log likelihood improvement under which the rounds stop
+    :type lh_epsilon: float
+    :return: optimized log likelihood
+    :rtype: float
+    """
+    logger = logging.getLogger('pastml')
+    log_lh = sum(get_bottom_up_loglikelihood(tree=tree, character=character, is_marginal=True, model=model,
+                                             alter=True) for tree in forest)
+    for i in range(max_rounds):
+        prev_log_lh = log_lh
+        for epoch in range(model.num_epochs):
+            model.set_active_epoch(epoch)
+            epoch_frequencies = model.observed_frequencies[epoch]
+            # the EpochModel itself is optimised (not the model of the epoch),
+            # so that the likelihood is calculated with the models of all the epochs
+            log_lh = optimize_likelihood_params(forest=forest, character=character, model=model,
+                                                observed_frequencies=epoch_frequencies
+                                                if epoch_frequencies is not None else observed_frequencies)
+        logger.debug('Epoch optimisation round {}: log likelihood {:.6f}.'.format(i + 1, log_lh))
+        if log_lh - prev_log_lh < lh_epsilon:
+            break
+    model.set_active_epoch(0)
+    return log_lh
+
+
 def optimize_likelihood_params(forest, character, observed_frequencies, model):
     """
-    Optimizes the likelihood parameters (state frequencies and scaling factor) for the given trees.
+    Optimizes the likelihood parameters of the given model (e.g. scaling factor, state frequencies, kappa)
+    for the given trees, and sets them in the model.
+    Only the parameters that are not fixed are optimised (see pastml.models.Model.get_optimised_parameters);
+    for an EpochModel, only those of its active epoch.
 
-    :param model: model of character evolution
-    :type model: pastml.model.Model
-    :param avg_br_len: avg branch length
-    :type avg_br_len: float
+    The optimisation (L-BFGS-B) is run from the current parameter values first,
+    then (if the frequencies are optimised) from the observed frequencies, then from random values within the bounds,
+    up to 100 runs: the first successful run that reaches at least the log likelihood of these two starting points
+    is kept. If none succeeds, the best of the two starting points is kept.
+
     :param forest: trees of interest
     :type forest: list(ete3.Tree)
     :param character: character for which the likelihood is optimised
     :type character: str
-    :param frequencies: array of initial state frequencies
-    :type frequencies: numpy.array
-    :param sf: initial scaling factor
-    :type sf: float
-    :param optimise_sf: whether the scaling factor needs to be optimised
-    :type optimise_sf: bool
-    :param optimise_frequencies: whether the state frequencies need to be optimised
-    :type optimise_frequencies: bool
-    :param tau: a smoothing factor to apply to branch lengths during likelihood calculation.
-        If set to zero (default), zero internal branches will be collapsed instead.
-    :type tau: float
-    :return: optimized parameters and log likelihood: ((frequencies, scaling_factor), optimum)
-    :rtype: tuple
+    :param observed_frequencies: observed state frequencies, used as an alternative starting point
+        for the frequency optimisation
+    :type observed_frequencies: numpy.array
+    :param model: model of character evolution
+    :type model: pastml.models.Model or pastml.models.EpochModel.EpochModel
+    :return: optimized log likelihood
+    :rtype: float
     """
     bounds = model.get_bounds()
 
@@ -891,6 +934,9 @@ def marginal_counts(forest, character, model, n_repetitions=1_000):
 
 
 def optimise_likelihood(forest, character, model, observed_frequencies, model_freeze = False):
+    # an epoch model is optimised one epoch at a time
+    optimize_params = optimize_epoch_likelihood_params if isinstance(model, EpochModel) \
+        else optimize_likelihood_params
     for tree in forest:
         initialize_allowed_states(tree, character, model.states)
     logger = logging.getLogger('pastml')
@@ -921,7 +967,7 @@ def optimise_likelihood(forest, character, model, observed_frequencies, model_fr
                      )
         if not model.basic_params_fixed():
             model.fix_extra_params()
-            likelihood = optimize_likelihood_params(forest=forest, character=character, model=model,
+            likelihood = optimize_params(forest=forest, character=character, model=model,
                                                     observed_frequencies=observed_frequencies)
             if np.any(np.isnan(likelihood) or likelihood == -np.inf):
                 raise PastMLLikelihoodError('Failed to optimise the likelihood for your tree, '
@@ -937,8 +983,8 @@ def optimise_likelihood(forest, character, model, observed_frequencies, model_fr
                                      '\tlog likelihood:\t{:.6f}'.format(likelihood)))
         if not model.extra_params_fixed():
             likelihood = \
-                optimize_likelihood_params(forest=forest, character=character, model=model,
-                                           observed_frequencies=observed_frequencies)
+                optimize_params(forest=forest, character=character, model=model,
+                                observed_frequencies=observed_frequencies)
             if np.any(np.isnan(likelihood) or likelihood == -np.inf):
                 raise PastMLLikelihoodError('Failed to calculate the likelihood for your tree, '
                                             'please check that you do not have contradicting {} states specified '

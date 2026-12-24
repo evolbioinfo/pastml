@@ -22,16 +22,33 @@ class EpochModel(object):
     only concern the parameters of the active epoch, the other epochs are kept as they are.
     """
 
-    def __init__(self, model_class, epoch_dates, **kwargs):
+    def __init__(self, model_class, epoch_dates, epoch_observed_frequencies=None, **kwargs):
         """
         :param model_class: the model class to be used in each epoch, e.g. pastml.models.F81Model.F81Model
         :param epoch_dates: the epoch boundaries (as dates), in increasing order (see pastml.epochs.get_epoch_dates):
             n boundaries define n + 1 epochs
         :type epoch_dates: list(float)
+        :param epoch_observed_frequencies: the observed state frequencies of each epoch
+            (None for an epoch with too few tips: the observed frequencies of the whole forest are then used),
+            see pastml.acr.calculate_epoch_observed_freqs.
+            They replace the observed_frequencies argument of the model of the epoch (used by EFT),
+            and are the starting frequencies of the optimisation of the epoch.
+        :type epoch_observed_frequencies: list(numpy.array)
         :param kwargs: the arguments for the model of each epoch (the same for all the epochs)
         """
         self._epoch_dates = list(epoch_dates)
-        self._models = [model_class(**kwargs) for _ in range(len(self._epoch_dates) + 1)]
+        num_epochs = len(self._epoch_dates) + 1
+        self._observed_frequencies = list(epoch_observed_frequencies) if epoch_observed_frequencies is not None \
+            else [None] * num_epochs
+        if len(self._observed_frequencies) != num_epochs:
+            raise ValueError('Expected observed frequencies for {} epochs, got {}.'
+                             .format(num_epochs, len(self._observed_frequencies)))
+        self._models = []
+        for freqs in self._observed_frequencies:
+            epoch_kwargs = dict(kwargs)
+            if freqs is not None:
+                epoch_kwargs['observed_frequencies'] = freqs
+            self._models.append(model_class(**epoch_kwargs))
         self._active_epoch = 0
         self._is_stationary = False
 
@@ -52,6 +69,13 @@ class EpochModel(object):
     @property
     def num_epochs(self):
         return len(self._models)
+
+    @property
+    def observed_frequencies(self):
+        """
+        The observed state frequencies of each epoch (None for an epoch with too few tips).
+        """
+        return self._observed_frequencies
 
     @property
     def active_epoch(self):
@@ -143,17 +167,21 @@ class EpochModel(object):
     def set_params_from_optimised(self, ps, **kwargs):
         self._active_model.set_params_from_optimised(ps, **kwargs)
 
+    # Fixing the parameters: it concerns all the epochs (they have the same model class)
+
     def extra_params_fixed(self):
-        return self._active_model.extra_params_fixed()
+        return all(model.extra_params_fixed() for model in self._models)
 
     def fix_extra_params(self):
-        self._active_model.fix_extra_params()
+        for model in self._models:
+            model.fix_extra_params()
 
     def unfix_extra_params(self):
-        self._active_model.unfix_extra_params()
+        for model in self._models:
+            model.unfix_extra_params()
 
     def basic_params_fixed(self):
-        return self._active_model.basic_params_fixed()
+        return all(model.basic_params_fixed() for model in self._models)
 
     # Output
 

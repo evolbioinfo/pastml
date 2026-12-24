@@ -22,7 +22,7 @@ from pastml.ml import MARGINAL_PROBABILITIES, is_ml, is_marginal, MPPA, ml_acr, 
 from pastml.sb_corrector import ARITHMETIC, GEOMETRIC, ALPHA, _LAMBDA, M_MIN, M_MAX, \
     sampling_bias_correction_pipeline, prune_tree_by_state_counts, PruneMethod, \
     get_inner_node_states, set_inner_node_states, read_frequency_priors, add_tree_suffixes, remove_tree_suffixes
-from pastml.epochs import EpochsType, get_epoch_dates, insert_epoch_cuts
+from pastml.epochs import EpochsType, get_epoch_dates, insert_epoch_cuts, OPT_EPOCHS_MIN_TIPS
 from pastml.models import MODEL, SCALING_FACTOR, SMOOTHING_FACTOR
 from pastml.models.CustomRatesModel import CustomRatesModel, CUSTOM_RATES
 from pastml.models.EFTModel import EFTModel, EFT
@@ -33,7 +33,7 @@ from pastml.models.JTTModel import JTTModel, JTT, JTT_STATES
 from pastml.parsimony import is_parsimonious, parsimonious_acr, ACCTRAN, DELTRAN, DOWNPASS, MP_METHODS, MP, \
     get_default_mp_method
 from pastml.tree import name_tree, annotate_dates, DATE, read_forest, DATE_CI, resolve_trees, IS_POLYTOMY, \
-    unresolve_trees, clear_extra_features, parse_date
+    unresolve_trees, clear_extra_features, parse_date, EPOCH
 from pastml.visualisation import get_formatted_date
 from pastml.visualisation.cytoscape_manager import visualize, TIMELINE_SAMPLED, TIMELINE_NODES, TIMELINE_LTT, \
     DIST_TO_ROOT_LABEL, DATE_LABEL
@@ -491,24 +491,61 @@ def acr(forest, df=None, columns=None, column2states=None, prediction_method=MPP
     return acr_results
 
 
-def calculate_observed_freqs(character, forest, states):
-    n = len(states)
+def count_tip_states(character, tips, state2index):
+    """
+    Counts the states of the given tips (a tip with k possible states adds 1/k to each of them).
+
+    :return: the state counts and the number of tips with missing data
+    :rtype: tuple(numpy.array, float)
+    """
+    counts = np.zeros(len(state2index), np.float64)
     missing_data = 0.
-    state2index = dict(zip(states, range(n)))
-    observed_frequencies = np.zeros(n, np.float64)
-    for tree in forest:
-        for _ in tree:
-            state = getattr(_, character, set())
-            if state:
-                num_node_states = len(state)
-                for _ in state:
-                    observed_frequencies[state2index[_]] += 1. / num_node_states
-            else:
-                missing_data += 1
+    for tip in tips:
+        state = getattr(tip, character, set())
+        if state:
+            num_node_states = len(state)
+            for _ in state:
+                counts[state2index[_]] += 1. / num_node_states
+        else:
+            missing_data += 1
+    return counts, missing_data
+
+
+def calculate_observed_freqs(character, forest, states):
+    state2index = dict(zip(states, range(len(states))))
+    observed_frequencies, missing_data = \
+        count_tip_states(character, (tip for tree in forest for tip in tree), state2index)
     total_count = observed_frequencies.sum() + missing_data
     observed_frequencies /= observed_frequencies.sum()
     missing_data /= total_count
     return missing_data, observed_frequencies, state2index
+
+
+def calculate_epoch_observed_freqs(character, forest, states, num_epochs, min_tips=OPT_EPOCHS_MIN_TIPS):
+    """
+    Calculates the observed state frequencies of each epoch, from the tips of the epoch
+    (the epoch of a tip is the one of the branch above it, see pastml.epochs.insert_epoch_cuts).
+
+    :param forest: the trees, cut at the epoch boundaries
+    :type forest: list(ete3.Tree)
+    :param num_epochs: number of epochs
+    :type num_epochs: int
+    :param min_tips: minimal number of annotated tips in an epoch to calculate its frequencies
+    :type min_tips: int
+    :return: the observed frequencies of each epoch, or None for an epoch with less than min_tips annotated tips
+        (the frequencies of the whole forest are then used instead)
+    :rtype: list(numpy.array)
+    """
+    state2index = dict(zip(states, range(len(states))))
+    epoch2tips = [[] for _ in range(num_epochs)]
+    for tree in forest:
+        for tip in tree:
+            epoch2tips[getattr(tip, EPOCH)].append(tip)
+    result = []
+    for tips in epoch2tips:
+        counts, missing_data = count_tip_states(character, tips, state2index)
+        result.append(counts / counts.sum() if len(tips) - missing_data >= min_tips else None)
+    return result
 
 
 def flatten_lists(lists):

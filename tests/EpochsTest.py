@@ -10,7 +10,10 @@ from ete3 import Tree
 
 from pastml.annotation import ForestStats
 from pastml.epochs import get_epoch_dates, check_dates, insert_epoch_cuts, remove_epoch_cuts, EpochsType
-from pastml.ml import get_bottom_up_loglikelihood, initialize_allowed_states, optimize_likelihood_params
+from pastml.acr import calculate_epoch_observed_freqs
+from pastml.ml import get_bottom_up_loglikelihood, initialize_allowed_states, optimize_likelihood_params, \
+    optimise_likelihood
+from pastml.models.EFTModel import EFTModel
 from pastml.models.EpochModel import EpochModel
 from pastml.models.F81Model import F81Model
 from pastml.models.HKYModel import HKYModel, HKY_STATES
@@ -331,6 +334,65 @@ class EpochModelTest(unittest.TestCase):
         self.assertGreaterEqual(optimised_lh, lh - 1e-6)
         self.assertAlmostEqual(optimised_lh, self.loglikelihood(forest, model), places=6)
         np.testing.assert_array_equal(epoch0, model.models[0].get_optimised_parameters())
+
+    def test_optimise_all_epochs(self):
+        # each round optimises every epoch, and the result is the likelihood of the final parameters
+        forest, epoch_dates = self.get_cut_forest([0.3, 0.6])
+        model = EpochModel(HKYModel, epoch_dates, forest_stats=ForestStats(forest, log=False))
+        lh = self.loglikelihood(forest, model)
+        model.unfix_extra_params()
+        before = [m.get_optimised_parameters().copy() for m in model.models]
+        optimised_lh = optimise_likelihood(forest=forest, character=CHARACTER, model=model,
+                                           observed_frequencies=np.array([0.25, 0.25, 0.25, 0.25]))
+        self.assertGreater(optimised_lh, lh)
+        self.assertAlmostEqual(optimised_lh, self.loglikelihood(forest, model), places=6)
+        for k, m in enumerate(model.models):
+            self.assertFalse(np.allclose(before[k], m.get_optimised_parameters()),
+                             msg='Epoch {} was not optimised'.format(k))
+        self.assertEqual(0, model.active_epoch)
+
+    def test_epochs_at_least_as_good_as_one_model(self):
+        # starting from the optimum without epochs, the epochs can only improve the likelihood
+        observed_frequencies = np.array([0.25, 0.25, 0.25, 0.25])
+        forest = self.make_forest()
+        forest_stats = ForestStats(forest, log=False)
+        model = F81Model(states=HKY_STATES, forest_stats=forest_stats)
+        lh = optimise_likelihood(forest=forest, character=CHARACTER, model=model,
+                                 observed_frequencies=observed_frequencies)
+        cut_forest, epoch_dates = self.get_cut_forest([0.5])
+        epoch_model = EpochModel(F81Model, epoch_dates, states=HKY_STATES, forest_stats=forest_stats)
+        for m in epoch_model.models:
+            m.sf, m.frequencies = model.sf, model.frequencies.copy()
+        epoch_lh = optimise_likelihood(forest=cut_forest, character=CHARACTER, model=epoch_model,
+                                       observed_frequencies=observed_frequencies)
+        self.assertGreaterEqual(epoch_lh, lh - 1e-6)
+
+    def test_fix_extra_params_in_all_epochs(self):
+        forest, epoch_dates = self.get_cut_forest([0.5])
+        model = EpochModel(HKYModel, epoch_dates, forest_stats=ForestStats(forest, log=False))
+        model.fix_extra_params()
+        self.assertTrue(model.extra_params_fixed())
+        self.assertTrue(all(m.extra_params_fixed() for m in model.models))
+        model.unfix_extra_params()
+        self.assertFalse(any(m.extra_params_fixed() for m in model.models))
+
+    def test_epoch_observed_frequencies(self):
+        # epoch 0 (before 2): 12 annotated tips (8 A, 4 C); epoch 1: 3 tips, too few for frequencies of their own
+        tree = make_tree('({},(c1:1,c2:1,t1:1)n:2)r;'.format(','.join('a{}:1'.format(i) for i in range(12))))
+        for tip in tree:
+            tip.add_feature(CHARACTER, {'A'} if tip.name.startswith('a') and int(tip.name[1:]) < 8 else {'C'})
+        insert_epoch_cuts([tree], [2])
+        frequencies = calculate_epoch_observed_freqs(CHARACTER, [tree], HKY_STATES, 2)
+        np.testing.assert_allclose([2 / 3, 1 / 3, 0, 0], frequencies[0])
+        self.assertIsNone(frequencies[1])
+        self.assertIsNotNone(calculate_epoch_observed_freqs(CHARACTER, [tree], HKY_STATES, 2, min_tips=3)[1])
+
+        # EFT uses the frequencies of the epoch, or those of the whole forest if the epoch has none
+        forest_frequencies = np.array([0.4, 0.3, 0.2, 0.1])
+        model = EpochModel(EFTModel, [2], epoch_observed_frequencies=frequencies, states=HKY_STATES,
+                           forest_stats=ForestStats([tree], log=False), observed_frequencies=forest_frequencies)
+        np.testing.assert_allclose(frequencies[0], model.models[0].frequencies)
+        np.testing.assert_allclose(forest_frequencies, model.models[1].frequencies)
 
     def test_save_parameters(self):
         forest, epoch_dates = self.get_cut_forest([0.5])

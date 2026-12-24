@@ -9,6 +9,16 @@ from pastml.tree import DATE, IS_EPOCH_CUT, EPOCH_DATE, EPOCH
 # as a fraction of the time span of the tree(s)
 DATE_TOLERANCE = 0.01
 
+# max optimization iterations
+OPT_EPOCHS_MAX_ITER = 32
+
+# log-likelihood convergence threshold
+OPT_EPOCHS_LH_EPSILON = 1e-1
+
+# min number of annotated tips in an epoch to start its optimisation from its own observed frequencies
+# (otherwise the observed frequencies of the whole forest are used)
+OPT_EPOCHS_MIN_TIPS = 10
+
 class EpochsType(str, Enum):
     EPOCHS_DATE = 'date'
     EPOCHS_SINCE_ROOT = 'since_root'
