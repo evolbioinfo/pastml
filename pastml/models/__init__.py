@@ -404,8 +404,8 @@ class ModelWithFrequencies(Model):
                             if unknown_freq_states:
                                 logger.error('Frequencies for some of the states ({}) are missing from parameters, '
                                              'setting them to {}.'.format(', '.join(unknown_freq_states), min_freq))
-                            frequencies = np.maximum(self._frequencies, min_freq)
-                            frequencies /= frequencies.sum()
+                            self._frequencies = np.maximum(self._frequencies, min_freq)
+                            self._frequencies /= self._frequencies.sum()
                             self._optimise_frequencies = reoptimise and not self._frequency_smoothing
                 except:
                     logger.error('Could not convert the frequencies given in parameters ({}) to float, '
