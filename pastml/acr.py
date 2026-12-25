@@ -22,7 +22,8 @@ from pastml.ml import MARGINAL_PROBABILITIES, is_ml, is_marginal, MPPA, ml_acr, 
 from pastml.sb_corrector import ARITHMETIC, GEOMETRIC, ALPHA, _LAMBDA, M_MIN, M_MAX, \
     sampling_bias_correction_pipeline, prune_tree_by_state_counts, PruneMethod, \
     get_inner_node_states, set_inner_node_states, read_frequency_priors, add_tree_suffixes, remove_tree_suffixes
-from pastml.epochs import EpochsType, get_epoch_dates, insert_epoch_cuts, OPT_EPOCHS_MIN_TIPS
+from pastml.epochs import EpochsType, get_epoch_dates, insert_epoch_cuts, remove_epoch_cuts, OPT_EPOCHS_MIN_TIPS
+from pastml.models.EpochModel import EpochModel
 from pastml.models import MODEL, SCALING_FACTOR, SMOOTHING_FACTOR
 from pastml.models.CustomRatesModel import CustomRatesModel, CUSTOM_RATES
 from pastml.models.EFTModel import EFTModel, EFT
@@ -33,7 +34,7 @@ from pastml.models.JTTModel import JTTModel, JTT, JTT_STATES
 from pastml.parsimony import is_parsimonious, parsimonious_acr, ACCTRAN, DELTRAN, DOWNPASS, MP_METHODS, MP, \
     get_default_mp_method
 from pastml.tree import name_tree, annotate_dates, DATE, read_forest, DATE_CI, resolve_trees, IS_POLYTOMY, \
-    unresolve_trees, clear_extra_features, parse_date, EPOCH
+    unresolve_trees, clear_extra_features, parse_date, EPOCH, IS_EPOCH_CUT
 from pastml.visualisation import get_formatted_date
 from pastml.visualisation.cytoscape_manager import visualize, TIMELINE_SAMPLED, TIMELINE_NODES, TIMELINE_LTT, \
     DIST_TO_ROOT_LABEL, DATE_LABEL
@@ -171,11 +172,15 @@ def acr(forest, df=None, columns=None, column2states=None, prediction_method=MPP
     :type optimized_counts: dict
     :param prune_method: criterion used to choose the tips to prune.
     :type prune_method: pastml.sb_corrector.PruneMethod
-    :param epoch_dates: List of boundary epoch cuts.
-        For example, if the user wants to consider three epochs: [2010, 2012), [2012, 2017), and [2017, 2024],
-        the epoch_dates argument should only comprise the epoch boundaries: [2012, 2017] 
+    :param epoch_dates: (optional, default is None, i.e. a single epoch) the boundaries between consecutive epochs,
+        as dates, in increasing order. For example, for three epochs [2010, 2012), [2012, 2017) and [2017, 2024],
+        epoch_dates should only comprise the boundaries: [2012, 2017].
+        The model parameters are then optimised separately within each epoch.
+        The trees are cut at the boundaries (see pastml.epochs.insert_epoch_cuts) for the reconstruction,
+        and restored at the end. For now, it only works with the JOINT method
+        (see _check_epoch_options for the other restrictions).
     :type epoch_dates: list(float)
-    
+
 
     :return: list of ACR result dictionaries, one per character.
     :rtype: list(dict)
@@ -237,6 +242,16 @@ def acr(forest, df=None, columns=None, column2states=None, prediction_method=MPP
     prediction_methods = value2list(len(columns), prediction_method, MPPA)
     models = value2list(len(columns), model, F81)
 
+    # Epoch-based inference: the trees are cut at the epoch boundaries
+    # (after the forest stats are calculated, as the cuts would change the numbers of nodes and the branch lengths)
+    if epoch_dates:
+        _check_epoch_options(prediction_methods, parameters=column2parameters, tau=tau,
+                             frequency_smoothing=frequency_smoothing, resolve_polytomies=resolve_polytomies,
+                             sampling_bias_correction=sampling_bias_correction and optimized_counts)
+        if any(getattr(n, DATE, None) is None for root in forest for n in root.traverse()):
+            annotate_dates(forest)
+        insert_epoch_cuts(forest, epoch_dates)
+
     def get_states(method, model, column):
         initial_states = column2states[column]
         if not is_ml(method) or model not in {HKY, JTT}:
@@ -296,11 +311,26 @@ def acr(forest, df=None, columns=None, column2states=None, prediction_method=MPP
                                  .format(missing_data) if missing_data else '')
                          )
 
-            model_instance = model2class[model](parameter_file=params, rate_matrix_file=rate_file, reoptimise=reoptimise,
-                                                frequency_smoothing=frequency_smoothing, tau=tau,
-                                                optimise_tau=optimise_tau, states=states,
-                                                forest_stats=column2subsampled_forest_stats.get(character, forest_stats),
-                                                observed_frequencies=observed_frequencies, character=character)
+            model_kwargs = dict(parameter_file=params, rate_matrix_file=rate_file, reoptimise=reoptimise,
+                                frequency_smoothing=frequency_smoothing, tau=tau,
+                                optimise_tau=optimise_tau, states=states,
+                                forest_stats=column2subsampled_forest_stats.get(character, forest_stats),
+                                observed_frequencies=observed_frequencies, character=character)
+            if epoch_dates:
+                # the same model in each epoch, each epoch with its own parameters
+                epoch_frequencies = calculate_epoch_observed_freqs(character=character, forest=forest, states=states,
+                                                                   num_epochs=len(epoch_dates) + 1)
+                logger.debug('Observed frequencies per epoch for {}:{}'
+                             .format(character,
+                                     ''.join('\n\tepoch {}:\t{}'
+                                             .format(k, 'too few tips, the overall ones are used' if freqs is None
+                                                     else ', '.join('{}: {:.6f}'.format(state, f)
+                                                                    for state, f in zip(states, freqs)))
+                                             for k, freqs in enumerate(epoch_frequencies))))
+                model_instance = EpochModel(model2class[model], epoch_dates,
+                                            epoch_observed_frequencies=epoch_frequencies, **model_kwargs)
+            else:
+                model_instance = model2class[model](**model_kwargs)
             character2settings[character] = [prediction_method, model_instance, observed_frequencies]
         else:
             raise ValueError('Method {} is unknown, should be one of ML ({}), one of MP ({}) or {}'
@@ -480,6 +510,15 @@ def acr(forest, df=None, columns=None, column2states=None, prediction_method=MPP
             logger.setLevel(level)
         logger.setLevel(level)
 
+    # Remove the epoch cuts (and their rows in the marginal probability tables)
+    if epoch_dates:
+        cut_names = [n.name for root in forest for n in root.traverse() if getattr(n, IS_EPOCH_CUT, False)]
+        remove_epoch_cuts(forest)
+        for acr_result in acr_results:
+            if MARGINAL_PROBABILITIES in acr_result:
+                acr_result[MARGINAL_PROBABILITIES] = \
+                    acr_result[MARGINAL_PROBABILITIES].drop(index=cut_names, errors='ignore')
+
     # Restore the inner-node names changed for the sampling bias correction on a forest
     # (after the polytomy resolution, as it maps the states of the pruned forest again)
     suffixed2original = remove_tree_suffixes(renamed_nodes)
@@ -582,6 +621,37 @@ def _check_sampling_bias_correction_methods(columns, prediction_method, freq_pri
         raise ValueError('Sampling bias correction is only compatible with the ML methods ({}), '
                          'but the following columns with prior frequencies are analysed with other methods: {}.'
                          .format(', '.join(sorted(sb_ml_methods)), ', '.join(wrong_columns)))
+
+
+def _check_epoch_options(prediction_methods, parameters=None, tau=0, frequency_smoothing=False,
+                         resolve_polytomies=False, sampling_bias_correction=False):
+    """
+    Checks that the options are compatible with the epoch-based inference (--epochs).
+    For now, it only works with the JOINT method, and without fixed parameters, smoothing,
+    polytomy resolution or sampling bias correction.
+
+    :param prediction_methods: the prediction method(s) of the characters
+    :type prediction_methods: str or list(str)
+    :param tau: the smoothing factor (None stands for an optimised one, i.e. --smoothing)
+    """
+    if isinstance(prediction_methods, str):
+        prediction_methods = [prediction_methods]
+    non_ml_methods = sorted({m for m in prediction_methods if not is_ml(m)})
+    if non_ml_methods:
+        raise ValueError('Epoch-based inference (--epochs) only makes sense with the ML methods, '
+                         'but the following methods were specified: {}.'.format(', '.join(non_ml_methods)))
+    other_methods = sorted({m for m in prediction_methods if JOINT != m})
+    if other_methods:
+        raise NotImplementedError('Epoch-based inference (--epochs) currently only works with the {} method, '
+                                  'but the following methods were specified: {}.'
+                                  .format(JOINT, ', '.join(other_methods)))
+    for (is_set, option) in ((parameters, '--parameters'), (tau is None or tau > 0, '--smoothing'),
+                             (frequency_smoothing, '--frequency_smoothing'),
+                             (resolve_polytomies, '--resolve_polytomies'),
+                             (sampling_bias_correction, 'sampling bias correction')):
+        if is_set:
+            raise NotImplementedError('Epoch-based inference (--epochs) currently does not work with {}.'
+                                      .format(option))
 
 
 # TODO: complete argument documentation
@@ -829,6 +899,11 @@ def pastml_pipeline(tree, data=None, data_sep='\t', id_index=0,
     if threads < 1:
         threads = max(os.cpu_count(), 1)
     
+    if epochs is not None:
+        _check_epoch_options(prediction_method if prediction_method is not None else MPPA, parameters=parameters,
+                             tau=None if smoothing else 0, frequency_smoothing=frequency_smoothing,
+                             resolve_polytomies=resolve_polytomies)
+
     if sampling_bias_correction and freq_priors:
         # Read the prior frequencies once: the dictionary is then used by both the checks and the SB pipeline
         freq_priors = read_frequency_priors(freq_priors, freq_priors_format)
@@ -1184,9 +1259,8 @@ def _validate_input(tree_nwk, columns=None, name_column=None, data=None, data_se
 
     epoch_dates = None
     if epochs is not None:
+        # (the trees are cut at these dates later, in acr)
         epoch_dates = get_epoch_dates(roots, epochs, epoch_type)
-        insert_epoch_cuts(roots, epoch_dates)
-        raise NotImplementedError('Epoch-based inference (--epochs) is not implemented yet.')
     logger.debug('Finished input validation.')
 
     column2states = {c: np.array(sorted(states)) for c, states in column2states.items()}

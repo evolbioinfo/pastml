@@ -2,15 +2,18 @@
 # $ python -m unittest tests.EpochsTest -v
 
 import io
+import os
 import random
+import tempfile
 import unittest
 
 import numpy as np
+import pandas as pd
 from ete3 import Tree
 
 from pastml.annotation import ForestStats
 from pastml.epochs import get_epoch_dates, check_dates, insert_epoch_cuts, remove_epoch_cuts, EpochsType
-from pastml.acr import calculate_epoch_observed_freqs
+from pastml.acr import calculate_epoch_observed_freqs, acr, pastml_pipeline
 from pastml.ml import get_bottom_up_loglikelihood, initialize_allowed_states, optimize_likelihood_params, \
     optimise_likelihood
 from pastml.models.EFTModel import EFTModel
@@ -405,6 +408,86 @@ class EpochModelTest(unittest.TestCase):
             for key in ('scaling_factor', 'smoothing_factor', 'kappa', 'A', 'T'):
                 self.assertIn('{}.epoch_{}'.format(key, k), keys)
         self.assertEqual(len(keys), len(set(keys)))
+
+
+class EpochPipelineTest(unittest.TestCase):
+    """Epoch-based inference through pastml_pipeline (--epochs) and acr (epoch_dates)."""
+
+    def setUp(self):
+        random.seed(11)
+        np.random.seed(11)
+        tree = Tree()
+        tree.populate(30, random_branches=True)
+        for i, node in enumerate(tree.traverse('preorder')):
+            node.name = 'n{}'.format(i)
+            node.dist = max(node.dist, 0.01)
+        self.tree = tree
+        self.work_dir = tempfile.TemporaryDirectory()
+        self.tree_file = os.path.join(self.work_dir.name, 'tree.nwk')
+        tree.write(outfile=self.tree_file, format=1, format_root_node=True)
+        self.data_file = os.path.join(self.work_dir.name, 'data.tab')
+        self.df = pd.DataFrame({CHARACTER: [random.choice('ABC') for _ in tree]},
+                               index=pd.Index([tip.name for tip in tree], name='id'))
+        self.df.to_csv(self.data_file, sep='\t')
+
+    def tearDown(self):
+        self.work_dir.cleanup()
+
+    def run_pipeline(self, **kwargs):
+        pastml_pipeline(tree=self.tree_file, data=self.data_file, columns=[CHARACTER],
+                        epochs=[0.5], epoch_type='relative',
+                        work_dir=os.path.join(self.work_dir.name, 'out'), **kwargs)
+
+    def test_unsupported_options(self):
+        message = 'Epoch-based inference'
+        for method in ('MPPA', 'MAP', 'ML'):
+            self.assertRaisesRegex(NotImplementedError, message, self.run_pipeline, prediction_method=method)
+        for method in ('DOWNPASS', 'COPY'):
+            self.assertRaisesRegex(ValueError, message, self.run_pipeline, prediction_method=method)
+        for option in ('smoothing', 'frequency_smoothing', 'resolve_polytomies'):
+            self.assertRaisesRegex(NotImplementedError, message, self.run_pipeline,
+                                   prediction_method='JOINT', **{option: True})
+        self.assertRaisesRegex(NotImplementedError, message, self.run_pipeline, prediction_method='JOINT',
+                               parameters=self.data_file)
+        # the same checks when acr is called directly
+        self.assertRaisesRegex(NotImplementedError, message, acr, [self.tree.copy()], df=self.df,
+                               prediction_method='MPPA', epoch_dates=[0.5])
+
+    def test_joint_pipeline(self):
+        self.run_pipeline(prediction_method='JOINT', model='F81')
+        out_dir = os.path.join(self.work_dir.name, 'out')
+        # the parameters of each epoch
+        param_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith('params.'))
+        params = pd.read_csv(param_file, sep='\t', index_col=0)['value']
+        self.assertIn('epoch_boundary_0', params.index)
+        for k in (0, 1):
+            self.assertIn('scaling_factor.epoch_{}'.format(k), params.index)
+        # the forest stats are those of the uncut tree
+        self.assertEqual(len(list(self.tree.traverse())), int(params['num_nodes']))
+        # a state for each node of the input tree, and no epoch cut in the outputs
+        states = pd.read_csv(os.path.join(out_dir, 'combined_ancestral_states.tab'), sep='\t', index_col=0)
+        self.assertEqual({n.name for n in self.tree.traverse()}, set(states.index))
+        self.assertFalse(states[CHARACTER].isnull().any())
+        out_tree_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.endswith('.nwk'))
+        out_tree = Tree(out_tree_file, format=3)
+        self.assertEqual(len(list(self.tree.traverse())), len(list(out_tree.traverse())))
+        self.assertEqual(0, self.tree.robinson_foulds(out_tree, unrooted_trees=False)[0])
+
+    def test_acr(self):
+        forest = [self.tree.copy()]
+        nwk = forest[0].write(format=1, format_root_node=True)
+        t_max = max(tip.get_distance(forest[0]) for tip in forest[0])
+        results = acr(forest, df=self.df, prediction_method='JOINT', epoch_dates=[t_max / 3, 2 * t_max / 3])
+        model = results[0]['model']
+        self.assertIsInstance(model, EpochModel)
+        self.assertEqual(3, model.num_epochs)
+        self.assertEqual(len(list(self.tree.traverse())), model.forest_stats.num_nodes)
+        # the cuts are removed: the same tree, with a state on each node
+        self.assertEqual(nwk, forest[0].write(format=1, format_root_node=True))
+        for n in forest[0].traverse():
+            self.assertTrue(getattr(n, CHARACTER, None), msg='No state for {}'.format(n.name))
+            self.assertFalse(hasattr(n, EPOCH) or hasattr(n, IS_EPOCH_CUT))
+
 
 
 if __name__ == '__main__':

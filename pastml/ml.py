@@ -292,7 +292,12 @@ def optimize_likelihood_params(forest, character, observed_frequencies, model):
             vs = x0_EFT
         else:
             vs = np.random.uniform(bounds[:, 0], bounds[:, 1])
-        fres = minimize(get_v, x0=vs, method='L-BFGS-B', bounds=bounds)
+        try:
+            fres = minimize(get_v, x0=vs, method='L-BFGS-B', bounds=bounds)
+        except ValueError:
+            # scipy can fail when the optimisation reaches a bound
+            # ("x0 violates bound constraints" in its finite-difference gradient): try another starting point
+            continue
         if fres.success and not np.any(np.isnan(fres.x)):
             if -fres.fun >= best_log_lh:
                 model.set_params_from_optimised(fres.x)
