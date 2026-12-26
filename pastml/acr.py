@@ -22,7 +22,8 @@ from pastml.ml import MARGINAL_PROBABILITIES, is_ml, is_marginal, MPPA, ml_acr, 
 from pastml.sb_corrector import ARITHMETIC, GEOMETRIC, ALPHA, _LAMBDA, M_MIN, M_MAX, \
     sampling_bias_correction_pipeline, prune_tree_by_state_counts, PruneMethod, \
     get_inner_node_states, set_inner_node_states, read_frequency_priors, add_tree_suffixes, remove_tree_suffixes
-from pastml.epochs import EpochsType, get_epoch_dates, insert_epoch_cuts, remove_epoch_cuts, OPT_EPOCHS_MIN_TIPS
+from pastml.epochs import EpochsType, get_epoch_dates, insert_epoch_cuts, remove_epoch_cuts, OPT_EPOCHS_MIN_TIPS, \
+    MIN_EPOCH_FREQUENCY
 from pastml.models.EpochModel import EpochModel
 from pastml.models import MODEL, SCALING_FACTOR, SMOOTHING_FACTOR
 from pastml.models.CustomRatesModel import CustomRatesModel, CUSTOM_RATES
@@ -564,6 +565,9 @@ def calculate_epoch_observed_freqs(character, forest, states, num_epochs, min_ti
     """
     Calculates the observed state frequencies of each epoch, from the tips of the epoch
     (the epoch of a tip is the one of the branch above it, see pastml.epochs.insert_epoch_cuts).
+    The frequencies are kept above MIN_EPOCH_FREQUENCY (then renormalised): a state absent from the tips of an epoch
+    would otherwise get a zero frequency, which breaks the likelihood (e.g. with EFT, whose frequencies are fixed
+    to the observed ones: the top-down ratio of the epoch frequencies, or F81's normaliser, divides by 0).
 
     :param forest: the trees, cut at the epoch boundaries
     :type forest: list(ete3.Tree)
@@ -583,7 +587,11 @@ def calculate_epoch_observed_freqs(character, forest, states, num_epochs, min_ti
     result = []
     for tips in epoch2tips:
         counts, missing_data = count_tip_states(character, tips, state2index)
-        result.append(counts / counts.sum() if len(tips) - missing_data >= min_tips else None)
+        if len(tips) - missing_data < min_tips:
+            result.append(None)
+            continue
+        frequencies = np.maximum(counts / counts.sum(), MIN_EPOCH_FREQUENCY)
+        result.append(frequencies / frequencies.sum())
     return result
 
 
@@ -627,7 +635,7 @@ def _check_epoch_options(prediction_methods, parameters=None, tau=0, frequency_s
                          resolve_polytomies=False, sampling_bias_correction=False):
     """
     Checks that the options are compatible with the epoch-based inference (--epochs).
-    For now, it only works with the JOINT method, and without fixed parameters, smoothing,
+    For now, it only works with the ML methods (except ALL), and without fixed parameters, smoothing,
     polytomy resolution or sampling bias correction.
 
     :param prediction_methods: the prediction method(s) of the characters
@@ -640,11 +648,10 @@ def _check_epoch_options(prediction_methods, parameters=None, tau=0, frequency_s
     if non_ml_methods:
         raise ValueError('Epoch-based inference (--epochs) only makes sense with the ML methods, '
                          'but the following methods were specified: {}.'.format(', '.join(non_ml_methods)))
-    other_methods = sorted({m for m in prediction_methods if JOINT != m})
-    if other_methods:
-        raise NotImplementedError('Epoch-based inference (--epochs) currently only works with the {} method, '
-                                  'but the following methods were specified: {}.'
-                                  .format(JOINT, ', '.join(other_methods)))
+    if ALL in prediction_methods:
+        # ALL also runs the parsimonious methods, which would run on the tree with the epoch cuts
+        raise NotImplementedError('Epoch-based inference (--epochs) currently does not work with the {} method.'
+                                  .format(ALL))
     for (is_set, option) in ((parameters, '--parameters'), (tau is None or tau > 0, '--smoothing'),
                              (frequency_smoothing, '--frequency_smoothing'),
                              (resolve_polytomies, '--resolve_polytomies'),

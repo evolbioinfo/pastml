@@ -12,15 +12,19 @@ import pandas as pd
 from ete3 import Tree
 
 from pastml.annotation import ForestStats
-from pastml.epochs import get_epoch_dates, check_dates, insert_epoch_cuts, remove_epoch_cuts, EpochsType
+from pastml.epochs import get_epoch_dates, check_dates, insert_epoch_cuts, remove_epoch_cuts, EpochsType, \
+    MIN_EPOCH_FREQUENCY
 from pastml.acr import calculate_epoch_observed_freqs, acr, pastml_pipeline
+from pastml import get_personalized_feature_name
 from pastml.ml import get_bottom_up_loglikelihood, initialize_allowed_states, optimize_likelihood_params, \
-    optimise_likelihood
+    optimise_likelihood, calculate_top_down_likelihood, calculate_marginal_likelihoods, \
+    convert_likelihoods_to_probabilities, ml_acr, ALLOWED_STATES, MARGINAL_PROBABILITIES, \
+    RESTRICTED_LOG_LIKELIHOOD_FORMAT_STR, JOINT, MAP, MPPA
 from pastml.models.EFTModel import EFTModel
 from pastml.models.EpochModel import EpochModel
 from pastml.models.F81Model import F81Model
 from pastml.models.HKYModel import HKYModel, HKY_STATES
-from pastml.tree import annotate_dates, DATE, EPOCH, EPOCH_DATE, IS_EPOCH_CUT
+from pastml.tree import annotate_dates, read_forest, DATE, EPOCH, EPOCH_DATE, IS_EPOCH_CUT
 
 
 def make_tree(nwk, root_date=0.):
@@ -289,6 +293,65 @@ class EpochModelTest(unittest.TestCase):
     def test_same_parameters_same_likelihood_HKY(self):
         self.check_same_likelihood(HKYModel, sf=0.8, kappa=3, frequencies=np.array([0.4, 0.1, 0.3, 0.2]))
 
+    def test_same_parameters_same_ml_acr(self):
+        # identical parameters in all the epochs: the cuts must not change the marginals,
+        # the states chosen by JOINT, MAP and MPPA, or their restricted likelihoods
+        kwargs = dict(states=HKY_STATES, sf=1.3, frequencies=np.array([0.1, 0.2, 0.3, 0.4]))
+        forest = self.make_forest()
+        kwargs['forest_stats'] = ForestStats(forest, log=False)
+        cut_forest, epoch_dates = self.get_cut_forest([0.2, 0.5, 0.7])
+        all_results = []
+        for f, model in ((forest, F81Model(**kwargs)), (cut_forest, EpochModel(F81Model, epoch_dates, **kwargs))):
+            model.freeze()
+            results = ml_acr(f, CHARACTER, 'ML', model, kwargs['frequencies'], model_freeze=True)
+            all_results.append({r['method']: r for r in results})
+        expected, observed = all_results
+        real_nodes = [n.name for n in forest[0].traverse()]
+        for method in (JOINT, MAP, MPPA):
+            key = RESTRICTED_LOG_LIKELIHOOD_FORMAT_STR.format(method)
+            self.assertAlmostEqual(expected[method][key], observed[method][key], places=8, msg=method)
+            character = get_personalized_feature_name(CHARACTER, method)
+            name2states = {n.name: getattr(n, character) for n in cut_forest[0].traverse()}
+            for n in forest[0].traverse():
+                self.assertEqual(getattr(n, character), name2states[n.name], msg='{} {}'.format(method, n.name))
+        for method in (MAP, MPPA):
+            mps = observed[method][MARGINAL_PROBABILITIES]
+            # no epoch cut in the marginal probabilities
+            self.assertEqual(set(real_nodes), set(mps.index))
+            pd.testing.assert_frame_equal(expected[method][MARGINAL_PROBABILITIES].loc[real_nodes],
+                                          mps.loc[real_nodes], atol=1e-8)
+
+    def test_marginals_are_exact(self):
+        # different parameters in the epochs: compare the marginal probabilities of each node
+        # with the exact ones, obtained by fixing the node in each state and summing over all the others
+        forest, epoch_dates = self.get_cut_forest([0.3, 0.6])
+        tree = forest[0]
+        model = EpochModel(F81Model, epoch_dates, states=HKY_STATES, forest_stats=ForestStats(forest, log=False))
+        for k, (sf, frequencies) in enumerate(((0.5, [0.7, 0.1, 0.1, 0.1]), (3., [0.1, 0.2, 0.3, 0.4]),
+                                                (1.5, [0.25, 0.05, 0.05, 0.65]))):
+            model.models[k].sf *= sf
+            model.models[k].frequencies = np.array(frequencies)
+        initialize_allowed_states(tree, CHARACTER, model.states)
+        get_bottom_up_loglikelihood(tree, CHARACTER, model, is_marginal=True, alter=False)
+        calculate_top_down_likelihood(tree, CHARACTER, model)
+        calculate_marginal_likelihoods(tree, CHARACTER, model)
+        mps = convert_likelihoods_to_probabilities(tree, CHARACTER, model.states)
+
+        allowed_feature = get_personalized_feature_name(CHARACTER, ALLOWED_STATES)
+        for node in tree.traverse():
+            if node.is_leaf() or getattr(node, IS_EPOCH_CUT, False):
+                continue
+            allowed = getattr(node, allowed_feature)
+            exact = np.zeros(len(model.states))
+            for i in range(len(model.states)):
+                clamped = np.zeros(len(model.states))
+                clamped[i] = 1
+                node.add_feature(allowed_feature, clamped)
+                exact[i] = np.exp(get_bottom_up_loglikelihood(tree, CHARACTER, model, is_marginal=True, alter=False))
+            node.add_feature(allowed_feature, allowed)
+            np.testing.assert_allclose(exact / exact.sum(), mps.loc[node.name].values, atol=1e-10,
+                                       err_msg=node.name)
+
     def test_branch_and_root_use_their_epoch(self):
         forest, epoch_dates = self.get_cut_forest([0.5])
         model = EpochModel(F81Model, epoch_dates, states=HKY_STATES, forest_stats=ForestStats(forest, log=False))
@@ -386,7 +449,10 @@ class EpochModelTest(unittest.TestCase):
             tip.add_feature(CHARACTER, {'A'} if tip.name.startswith('a') and int(tip.name[1:]) < 8 else {'C'})
         insert_epoch_cuts([tree], [2])
         frequencies = calculate_epoch_observed_freqs(CHARACTER, [tree], HKY_STATES, 2)
-        np.testing.assert_allclose([2 / 3, 1 / 3, 0, 0], frequencies[0])
+        # (the absent states get the minimal frequency, not 0)
+        np.testing.assert_allclose([2 / 3, 1 / 3, 0, 0], frequencies[0], atol=1e-5)
+        self.assertTrue(np.all(frequencies[0] >= MIN_EPOCH_FREQUENCY / 2))
+        self.assertAlmostEqual(1, frequencies[0].sum())
         self.assertIsNone(frequencies[1])
         self.assertIsNotNone(calculate_epoch_observed_freqs(CHARACTER, [tree], HKY_STATES, 2, min_tips=3)[1])
 
@@ -396,6 +462,28 @@ class EpochModelTest(unittest.TestCase):
                            forest_stats=ForestStats([tree], log=False), observed_frequencies=forest_frequencies)
         np.testing.assert_allclose(frequencies[0], model.models[0].frequencies)
         np.testing.assert_allclose(forest_frequencies, model.models[1].frequencies)
+
+    def test_eft_with_states_absent_from_an_epoch(self):
+        # epoch 0 (dates < 2.5): tips in A and B; epoch 1: all the tips in A (B absent, i.e. a zero observed
+        # frequency), which used to crash EFT (division by 0 in the top-down ratio of the epoch frequencies)
+        for early, late in (('B', 'A'), ('A', 'B')):
+            tree = make_tree('(({e},{l})x:1,({l2})y:1)r;'.format(
+                e=','.join('e{}:1'.format(i) for i in range(4)), l=','.join('l{}:2.5'.format(i) for i in range(4)),
+                l2=','.join('m{}:2'.format(i) for i in range(4))))
+            for tip in tree:
+                tip.add_feature(CHARACTER, {early} if tip.name.startswith('e') and int(tip.name[1:]) < 2 else {late})
+            stats = ForestStats([tree], log=False)
+            insert_epoch_cuts([tree], [2.5], tolerance_frac=0)
+            states = np.array(['A', 'B'])
+            frequencies = calculate_epoch_observed_freqs(CHARACTER, [tree], states, 2, min_tips=3)
+            for f in frequencies:
+                self.assertTrue(np.all(f >= MIN_EPOCH_FREQUENCY / 2))
+                self.assertAlmostEqual(1, f.sum())
+            model = EpochModel(EFTModel, [2.5], epoch_observed_frequencies=frequencies, states=states,
+                               forest_stats=stats, observed_frequencies=np.array([0.5, 0.5]))
+            results = ml_acr([tree], CHARACTER, 'MPPA', model, np.array([0.5, 0.5]))
+            self.assertTrue(np.isfinite(results[0]['log_likelihood']))
+            self.assertFalse(results[0][MARGINAL_PROBABILITIES].isnull().any().any())
 
     def test_save_parameters(self):
         forest, epoch_dates = self.get_cut_forest([0.5])
@@ -433,15 +521,14 @@ class EpochPipelineTest(unittest.TestCase):
     def tearDown(self):
         self.work_dir.cleanup()
 
-    def run_pipeline(self, **kwargs):
+    def run_pipeline(self, out='out', **kwargs):
         pastml_pipeline(tree=self.tree_file, data=self.data_file, columns=[CHARACTER],
                         epochs=[0.5], epoch_type='relative',
-                        work_dir=os.path.join(self.work_dir.name, 'out'), **kwargs)
+                        work_dir=os.path.join(self.work_dir.name, out), **kwargs)
 
     def test_unsupported_options(self):
         message = 'Epoch-based inference'
-        for method in ('MPPA', 'MAP', 'ML'):
-            self.assertRaisesRegex(NotImplementedError, message, self.run_pipeline, prediction_method=method)
+        self.assertRaisesRegex(NotImplementedError, message, self.run_pipeline, prediction_method='ALL')
         for method in ('DOWNPASS', 'COPY'):
             self.assertRaisesRegex(ValueError, message, self.run_pipeline, prediction_method=method)
         for option in ('smoothing', 'frequency_smoothing', 'resolve_polytomies'):
@@ -451,11 +538,16 @@ class EpochPipelineTest(unittest.TestCase):
                                parameters=self.data_file)
         # the same checks when acr is called directly
         self.assertRaisesRegex(NotImplementedError, message, acr, [self.tree.copy()], df=self.df,
-                               prediction_method='MPPA', epoch_dates=[0.5])
+                               prediction_method='ALL', epoch_dates=[0.5])
 
-    def test_joint_pipeline(self):
-        self.run_pipeline(prediction_method='JOINT', model='F81')
-        out_dir = os.path.join(self.work_dir.name, 'out')
+    def test_pipeline(self):
+        for method in ('JOINT', 'MAP', 'MPPA', 'ML'):
+            with self.subTest(method=method):
+                self.check_pipeline(method)
+
+    def check_pipeline(self, method):
+        self.run_pipeline(out=method, prediction_method=method, model='F81')
+        out_dir = os.path.join(self.work_dir.name, method)
         # the parameters of each epoch
         param_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.startswith('params.'))
         params = pd.read_csv(param_file, sep='\t', index_col=0)['value']
@@ -465,9 +557,17 @@ class EpochPipelineTest(unittest.TestCase):
         # the forest stats are those of the uncut tree
         self.assertEqual(len(list(self.tree.traverse())), int(params['num_nodes']))
         # a state for each node of the input tree, and no epoch cut in the outputs
+        node_names = {n.name for n in self.tree.traverse()}
         states = pd.read_csv(os.path.join(out_dir, 'combined_ancestral_states.tab'), sep='\t', index_col=0)
-        self.assertEqual({n.name for n in self.tree.traverse()}, set(states.index))
-        self.assertFalse(states[CHARACTER].isnull().any())
+        self.assertEqual(node_names, set(states.index))
+        # (a node with several MPPA states has one row per state, with the other methods' states only in one)
+        self.assertTrue((states.groupby(level=0).count() > 0).all().all())
+        if method != 'JOINT':
+            mp_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir)
+                           if f.startswith('marginal_probabilities'))
+            mps = pd.read_csv(mp_file, sep='\t', index_col=0)
+            self.assertEqual(node_names, set(mps.index))
+            np.testing.assert_allclose(1, mps.sum(axis=1))
         out_tree_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.endswith('.nwk'))
         out_tree = Tree(out_tree_file, format=3)
         self.assertEqual(len(list(self.tree.traverse())), len(list(out_tree.traverse())))
@@ -488,6 +588,116 @@ class EpochPipelineTest(unittest.TestCase):
             self.assertTrue(getattr(n, CHARACTER, None), msg='No state for {}'.format(n.name))
             self.assertFalse(hasattr(n, EPOCH) or hasattr(n, IS_EPOCH_CUT))
 
+
+
+
+def make_dated_forest(seed, root_dates=(2000., 2003., 2008.), n_tips=15, scale=3):
+    """
+    A forest of random trees with uniquely named nodes, whose roots have the given dates
+    (by default the last tree starts after 2005, the boundary used in the tests).
+    """
+    random.seed(seed)
+    np.random.seed(seed)
+    forest = []
+    for t, root_date in enumerate(root_dates):
+        tree = Tree()
+        tree.populate(n_tips, random_branches=True)
+        for i, node in enumerate(tree.traverse('preorder')):
+            node.name = 't{}_n{}'.format(t, i)
+            node.dist = max(node.dist, 0.01) * scale
+        annotate_dates([tree], [root_date])
+        forest.append(tree)
+    return forest
+
+
+class EpochForestTest(unittest.TestCase):
+    """Epoch-based inference on a forest whose trees start at different dates."""
+
+    EPOCH_DATES = [2005.]
+
+    def setUp(self):
+        self.forest = make_dated_forest(5)
+        self.tip2state = {tip.name: random.choice(HKY_STATES) for tree in self.forest for tip in tree}
+        for tree in self.forest:
+            for tip in tree:
+                tip.add_feature(CHARACTER, {self.tip2state[tip.name]})
+
+    def test_cuts_in_a_forest(self):
+        forest = [tree.copy() for tree in self.forest]
+        nwks = [tree.write(format=1, format_root_node=True) for tree in forest]
+        insert_epoch_cuts(forest, self.EPOCH_DATES, tolerance_frac=0)
+        # the first tree crosses the boundary, the last one starts after it (all its branches in epoch 1)
+        self.assertTrue(forest[0].search_nodes(**{IS_EPOCH_CUT: True}))
+        self.assertFalse(forest[2].search_nodes(**{IS_EPOCH_CUT: True}))
+        self.assertTrue(all(1 == getattr(n, EPOCH) for n in forest[2].traverse()))
+        self.assertEqual(0, getattr(forest[0], EPOCH))
+        remove_epoch_cuts(forest)
+        self.assertEqual(nwks, [tree.write(format=1, format_root_node=True) for tree in forest])
+
+    def test_same_parameters_same_ml_acr(self):
+        # identical parameters in both epochs: the same results as without epochs, on each tree of the forest
+        kwargs = dict(states=HKY_STATES, sf=1.3, frequencies=np.array([0.1, 0.2, 0.3, 0.4]),
+                      forest_stats=ForestStats(self.forest, log=False))
+        forest = [tree.copy() for tree in self.forest]
+        cut_forest = [tree.copy() for tree in self.forest]
+        insert_epoch_cuts(cut_forest, self.EPOCH_DATES, tolerance_frac=0)
+        all_results = []
+        for f, model in ((forest, F81Model(**kwargs)),
+                         (cut_forest, EpochModel(F81Model, self.EPOCH_DATES, **kwargs))):
+            model.freeze()
+            results = ml_acr(f, CHARACTER, 'ML', model, kwargs['frequencies'], model_freeze=True)
+            all_results.append({r['method']: r for r in results})
+        expected, observed = all_results
+        real_nodes = [n.name for tree in forest for n in tree.traverse()]
+        for method in (JOINT, MAP, MPPA):
+            key = RESTRICTED_LOG_LIKELIHOOD_FORMAT_STR.format(method)
+            self.assertAlmostEqual(expected[method][key], observed[method][key], places=8, msg=method)
+            character = get_personalized_feature_name(CHARACTER, method)
+            name2states = {n.name: getattr(n, character) for tree in cut_forest for n in tree.traverse()}
+            for n in (n for tree in forest for n in tree.traverse()):
+                self.assertEqual(getattr(n, character), name2states[n.name], msg='{} {}'.format(method, n.name))
+        for method in (MAP, MPPA):
+            mps = observed[method][MARGINAL_PROBABILITIES]
+            self.assertEqual(set(real_nodes), set(mps.index))
+            pd.testing.assert_frame_equal(expected[method][MARGINAL_PROBABILITIES].loc[real_nodes],
+                                          mps.loc[real_nodes], atol=1e-8)
+
+    def test_pipeline(self):
+        with tempfile.TemporaryDirectory() as work_dir:
+            tree_file = os.path.join(work_dir, 'forest.nwk')
+            with open(tree_file, 'w') as f:
+                f.write('\n'.join(tree.write(format=1, format_root_node=True) for tree in self.forest) + '\n')
+            data_file = os.path.join(work_dir, 'data.tab')
+            pd.DataFrame({CHARACTER: [self.tip2state[tip.name] for tree in self.forest for tip in tree]},
+                         index=pd.Index([tip.name for tree in self.forest for tip in tree], name='id')) \
+                .to_csv(data_file, sep='\t')
+            node_names = {n.name for tree in self.forest for n in tree.traverse()}
+            for method in ('JOINT', 'MAP', 'MPPA'):
+                with self.subTest(method=method):
+                    out_dir = os.path.join(work_dir, method)
+                    pastml_pipeline(tree=tree_file, data=data_file, columns=[CHARACTER], prediction_method=method,
+                                    root_date=['2000', '2003', '2008'], epochs=self.EPOCH_DATES,
+                                    epoch_type='date', work_dir=out_dir)
+                    param_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir)
+                                      if f.startswith('params.'))
+                    params = pd.read_csv(param_file, sep='\t', index_col=0)['value']
+                    self.assertAlmostEqual(2005, float(params['epoch_boundary_0']))
+                    self.assertEqual(len(node_names), int(params['num_nodes']))
+                    states = pd.read_csv(os.path.join(out_dir, 'combined_ancestral_states.tab'), sep='\t',
+                                         index_col=0)
+                    self.assertEqual(node_names, set(states.index))
+                    self.assertFalse(states.isnull().any().any())
+                    if method != 'JOINT':
+                        mp_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir)
+                                       if f.startswith('marginal_probabilities'))
+                        self.assertEqual(node_names, set(pd.read_csv(mp_file, sep='\t', index_col=0).index))
+                    # the same trees in the output, without the epoch cuts
+                    out_tree_file = next(os.path.join(out_dir, f) for f in os.listdir(out_dir) if f.endswith('.nwk'))
+                    out_forest = read_forest(out_tree_file)
+                    self.assertEqual(len(self.forest), len(out_forest))
+                    for tree, out_tree in zip(self.forest, out_forest):
+                        self.assertEqual({n.name for n in tree.traverse()}, {n.name for n in out_tree.traverse()})
+                        self.assertEqual(0, tree.robinson_foulds(out_tree, unrooted_trees=False)[0])
 
 
 if __name__ == '__main__':

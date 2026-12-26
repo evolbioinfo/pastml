@@ -19,6 +19,10 @@ OPT_EPOCHS_LH_EPSILON = 1e-1
 # (otherwise the observed frequencies of the whole forest are used)
 OPT_EPOCHS_MIN_TIPS = 10
 
+# minimal state frequency in an epoch's observed frequencies (a zero would break the likelihood,
+# e.g. with EFT, whose frequencies are fixed to the observed ones)
+MIN_EPOCH_FREQUENCY = 1e-6
+
 class EpochsType(str, Enum):
     EPOCHS_DATE = 'date'
     EPOCHS_SINCE_ROOT = 'since_root'

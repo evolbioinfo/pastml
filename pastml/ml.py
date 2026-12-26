@@ -8,6 +8,7 @@ from scipy.optimize import minimize
 from pastml import get_personalized_feature_name, CHARACTER, METHOD, NUM_SCENARIOS, NUM_UNRESOLVED_NODES, \
     NUM_STATES_PER_NODE, PERC_UNRESOLVED, STATES
 from pastml.parsimony import parsimonious_acr, MP
+from pastml.tree import EPOCH
 from pastml.epochs import is_supressible, OPT_EPOCHS_LH_EPSILON, OPT_EPOCHS_MAX_ITER
 from pastml.models.EpochModel import EpochModel
 
@@ -348,12 +349,17 @@ def calc_node_td_likelihood(node, td_lh_feature, td_lh_sf_feature, bu_lh_feature
     node_pjis = np.transpose(model.get_branch_Pij(node))
     node_contribution = getattr(node, bu_lh_feature).dot(node_pjis)
     node_contribution[node_contribution <= 0] = 1
+
     parent_loglikelihood = np.log10(getattr(parent, td_lh_feature)) \
                            + np.log10(getattr(parent, bu_lh_feature)) - np.log10(node_contribution)
     factors = getattr(parent, td_lh_sf_feature) \
               + getattr(parent, bu_lh_sf_feature) - getattr(node, bu_lh_sf_feature)
     factors += rescale_log(parent_loglikelihood)
     parent_likelihood = np.power(10, parent_loglikelihood)
+    # epochs: if the parent's branch and the node's branch are in different epochs,
+    # multiply each parent state c by pi_parent_epoch(c) / pi_node_epoch(c)
+    if isinstance(model, EpochModel) and getattr(parent, EPOCH) != getattr(node, EPOCH):
+        parent_likelihood *= model.get_root_frequencies(parent) / model.get_root_frequencies(node)
     td_likelihood = parent_likelihood.dot(node_pjis)
     node.add_feature(td_lh_feature, np.maximum(td_likelihood, 0))
     node.add_feature(td_lh_sf_feature, factors)
@@ -497,14 +503,14 @@ def unalter_zero_node_joint_states(altered_nodes, feature):
                     joint_states[i] = allowed_index
 
 
-def calculate_marginal_likelihoods(tree, feature, frequencies, clean_up=True):
+def calculate_marginal_likelihoods(tree, feature, model, clean_up=True):
     """
     Calculates marginal likelihoods for each tree node
-    by multiplying state frequencies with their bottom-up and top-down likelihoods.
+    by multiplying the state frequencies of each node's epoch with their bottom-up and top-down likelihoods.
 
     :param tree: ete3.Tree, the tree of interest
     :param feature: str, character for which the likelihood is calculated
-    :param frequencies: numpy array of state frequencies
+    :param model: Model or EpochModel
     :return: void, stores the node marginal likelihoods in the get_personalised_feature_name(feature, LH) feature.
     """
     bu_lh_feature = get_personalized_feature_name(feature, BU_LH)
@@ -516,8 +522,11 @@ def calculate_marginal_likelihoods(tree, feature, frequencies, clean_up=True):
     allowed_state_feature = get_personalized_feature_name(feature, ALLOWED_STATES)
 
     for node in tree.traverse('preorder'):
-        calc_node_marginal_likelihood(node, lh_feature, lh_sf_feature, bu_lh_feature, bu_lh_sf_feature, td_lh_feature,
-                                      td_lh_sf_feature, allowed_state_feature, frequencies, clean_up)
+        # the epoch cuts are summed out: they get no marginal likelihoods
+        if not is_supressible(node):
+            calc_node_marginal_likelihood(node, lh_feature, lh_sf_feature, bu_lh_feature, bu_lh_sf_feature,
+                                          td_lh_feature, td_lh_sf_feature, allowed_state_feature,
+                                          model.get_root_frequencies(node), clean_up)
 
 
 def calc_node_marginal_likelihood(node, lh_feature, lh_sf_feature, bu_lh_feature, bu_lh_sf_feature, td_lh_feature,
@@ -565,6 +574,9 @@ def convert_likelihoods_to_probabilities(tree, feature, states):
     name2probs = {}
 
     for node in tree.traverse():
+        # the epoch cuts have no marginal likelihoods
+        if is_supressible(node):
+            continue
         lh = getattr(node, lh_feature)
         name2probs[node.name] = lh / lh.sum()
 
@@ -606,6 +618,10 @@ def choose_ancestral_states_mppa(tree, feature, states, force_joint=True):
     # select k in 1:n such as the correction between choosing 0, 0, ..., 1/k, ..., 1/k and our sorted array is min
     # and return the corresponding states
     for node in tree.traverse():
+        # the epoch cuts keep all their states allowed (they are summed out),
+        # and are not counted in the scenarios and unresolved nodes
+        if is_supressible(node):
+            continue
         marginal_likelihoods = getattr(node, lh_feature)
         if hasattr(node, allowed_state_feature + '.initial'):
             marginal_likelihoods *= getattr(node, allowed_state_feature + '.initial')
@@ -658,6 +674,9 @@ def choose_ancestral_states_map(tree, feature, states):
     _, state2array = get_state2allowed_states(states, False)
 
     for node in tree.traverse():
+        # the epoch cuts keep all their states allowed (they are summed out)
+        if is_supressible(node):
+            continue
         marginal_likelihoods = getattr(node, lh_feature)
         if hasattr(node, allowed_state_feature + '.initial'):
             marginal_likelihoods *= getattr(node, allowed_state_feature + '.initial')
@@ -779,7 +798,7 @@ def ml_acr(forest, character, prediction_method, model, observed_frequencies, fo
                 altered_nodes = alter_zero_node_allowed_states(tree, character)
             get_bottom_up_loglikelihood(tree=tree, character=character, is_marginal=True, model=model, alter=False)
             calculate_top_down_likelihood(tree, character, model=model)
-            calculate_marginal_likelihoods(tree, character, model.frequencies)
+            calculate_marginal_likelihoods(tree, character, model)
             # check_marginal_likelihoods(tree, character)
             mps.append(convert_likelihoods_to_probabilities(tree, character, model.states))
 
